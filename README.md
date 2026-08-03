@@ -25,15 +25,14 @@ Glassmorphic UI · Customizable themes · Windows-native integration
 | ✅ **Todo** | Task list with priorities, autosaved to disk |
 | 📋 **Clipboard** | Tracks last 12 clipboard entries across apps |
 | 📒 **Smart Notes** | Full note-taking panel with search and tagging |
-| 🎨 **Mood Mosaic** | Ambient colour tile driven by time of day |
-| 🕌 **Prayer Times** | *(Coming Soon)* Live API integration with background countdowns |
+| 🕌 **Prayer Times** | Live Aladhan API integration with next-prayer countdown |
 
 **Hub features:**
 - 🎨 Fully customizable widget theme (header + body RGBA)
 - 🖋️ Global custom font selection 
 - 📌 Pin (Always on Top) per widget
 - 🚀 Optional Windows startup integration toggle
-- 💾 All data persisted in `%APPDATA%\widjett\`
+- 💾 All data persisted in `%APPDATA%\Roaming\widjett\`
 
 ---
 
@@ -119,7 +118,35 @@ These files are created automatically on first run.
 
 ## 🔄 Changelog
 
-### v1.1.0 - Recent Updates
+### v1.2.0 - UI Fixes & Prayer Times Launch *(2026-07-19)*
+
+#### 🕌 Prayer Times Widget — Now Live
+- **Widget enabled**: Removed the temporary UI disable comment; `Prayer Times` now appears in the Hub launcher alongside all other widgets.
+- **Thread-safe fetch**: Replaced the old `QTimer.singleShot` cross-thread calls with a proper `queue.Queue` drain pattern (`_fetch_queue`). Background fetch results are now safely consumed on the main thread via a new `_tick()` method.
+- **Daily auto-refresh**: Moved the "re-fetch if date changed" check into `_tick()` so it happens once per second without blocking the UI.
+- **Graceful `requests` handling**: If the `requests` package is not installed the countdown label now shows a clear ❌ message instead of crashing.
+- **URL encoding**: City names with spaces/special characters are now `urllib.parse.quote`-encoded before being sent to the Aladhan API.
+- **Dedicated `LocationDialog`**: Replaced the hacked `EditTaskDialog` reuse with a proper `LocationDialog` class — a clean glassmorphic input dialog with Cancel / Save buttons.
+- **Button polish**: Settings ⚙ and Refresh ⟳ buttons now have full styled hover states matching the app's purple/teal accent palette with tooltips.
+
+#### 📅 Calendar Widget Improvements
+- **Jump-to-date picker**: Clicking the month/year label now opens a popup dialog (`_select_month_year`) with a month combo-box and year spin-box so you can jump to any month/year instantly.
+- **Month label → clickable button**: Replaced the static `QLabel` with a `QPushButton` (pointing-hand cursor, transparent style) to make the jump-to-date feature discoverable.
+- **Navigation arrow glyphs**: Swapped `◀`/`▶` for plain `<`/`>` to avoid potential font-rendering issues on some Windows configurations.
+- **Day button sizing**: Font size raised to `14px` and transparent borders added on non-event days to prevent layout jitter on hover.
+
+#### 🪟 Widget Drag — Edge Snapping
+- **Screen-edge snap**: Dragging any floating widget now snaps to the edges of the primary monitor when within 12 px, making neat widget arrangement effortless.
+
+#### 📒 Smart Notes
+- **Wider default size**: Minimum width increased from `420px` → `560px` and default resize set to `560×580` for a more comfortable writing area.
+
+#### 🏗️ Build / Spec
+- **Aggressive exclusions in `widjett.spec`**: Added a comprehensive exclusion list for unused PyQt5 sub-modules (`QtNetwork`, `QtWebEngine`, `QtSql`, `QtOpenGL`, etc.) and heavy scientific packages (`numpy`, `pandas`, `scipy`, `PIL`, `IPython`). This significantly reduces EXE build time and output size.
+
+---
+
+### v1.1.0 - Hub & Widgets Overhaul
 - **Hub UI Overhaul**: Replaced "Customize Colors" with a unified "General Settings" menu. Added the ability to select a global custom font and toggle Run on Windows Startup.
 - **New Widget**: Added the `Calendar` widget featuring an interactive grid, current-day highlighting, and a persistent daily events editor.
 - **Alarm Widget Rework**: Completely rebuilt from a single timer into a fully-fledged multi-alarm system (like a smartphone). Features include repeating days ("Mon", "Tue"), individual on/off toggles, and edit/delete capabilities with proper UI formatting.

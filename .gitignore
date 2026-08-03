@@ -1,6 +1,38 @@
-alarm.mp3
+# ── Build output ─────────────────────────────────────────────────────────────
+/dist/
+/build/
+
+# ── PyInstaller ───────────────────────────────────────────────────────────────
+*.spec.bak
+
+# ── Python cache ──────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# ── Runtime / user data (auto-generated, machine-specific) ───────────────────
+data.json
+
+# ── Audio / large assets (binary, no need to version) ────────────────────────
 alarm.wav
-/dist
-/build
-desktop
+alarm.mp3
+
+# ── IDE & editor ─────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+.env/
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
 auto_update_idea.md
+desktop

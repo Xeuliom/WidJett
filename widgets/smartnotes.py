@@ -24,11 +24,11 @@ from pathlib import Path
 
 from PyQt5.QtCore import (
     Qt, QTimer, QPoint, QEvent, pyqtSignal, QSize, QPropertyAnimation,
-    QEasingCurve,
+    QEasingCurve, QMimeData
 )
 from PyQt5.QtGui import (
     QColor, QFont, QPainter, QBrush, QPen, QLinearGradient, QIcon,
-    QPixmap, QPainterPath,
+    QPixmap, QPainterPath, QDrag
 )
 from PyQt5.QtWidgets import (
     QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
@@ -231,6 +231,34 @@ class NoteCard(QFrame):
     def leaveEvent(self, event):
         self._hovered = False
         self.update()
+
+    # ── dragging ──────────────────────────────────────────────────────────────
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_start_pos = event.pos()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not (event.buttons() & Qt.LeftButton):
+            return
+        if not hasattr(self, '_drag_start_pos'):
+            return
+            
+        distance = (event.pos() - self._drag_start_pos).manhattanLength()
+        if distance > QApplication.startDragDistance():
+            drag = QDrag(self)
+            mime_data = QMimeData()
+            mime_data.setText(self._note["id"])
+            drag.setMimeData(mime_data)
+            
+            pixmap = QPixmap(self.size())
+            pixmap.fill(Qt.transparent)
+            self.render(pixmap)
+            drag.setPixmap(pixmap)
+            drag.setHotSpot(event.pos())
+            
+            drag.exec_(Qt.MoveAction)
 
     # ── double-click ──────────────────────────────────────────────────────────
 
@@ -530,6 +558,7 @@ class SmartNotesWidget(QWidget):
     # ── UI construction ───────────────────────────────────────────────────────
 
     def _build_ui(self):
+        self.setAcceptDrops(True)
         self.setStyleSheet(
             "SmartNotesWidget {"
             f"  background: transparent;"
@@ -832,6 +861,52 @@ class SmartNotesWidget(QWidget):
             self._status_lbl.setText(f"{shown} of {total} notes")
         else:
             self._status_lbl.setText(f"{total} {s}")
+
+    # ── drag and drop ─────────────────────────────────────────────────────────
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasText():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasText():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        dragged_id = event.mimeData().text()
+        
+        pos = event.pos()
+        target_card = None
+        
+        container_pos = self._grid_container.mapFrom(self, pos)
+        child = self._grid_container.childAt(container_pos)
+        
+        while child:
+            if isinstance(child, NoteCard):
+                target_card = child
+                break
+            child = child.parentWidget()
+            
+        if not target_card:
+            return
+            
+        target_id = target_card._note["id"]
+        if target_id == dragged_id:
+            return
+            
+        dragged_note = next((n for n in self._notes if n["id"] == dragged_id), None)
+        target_note = next((n for n in self._notes if n["id"] == target_id), None)
+        
+        if dragged_note and target_note:
+            dragged_note["pinned"] = target_note.get("pinned", False)
+            self._notes.remove(dragged_note)
+            target_idx = self._notes.index(target_note)
+            self._notes.insert(target_idx, dragged_note)
+            
+            self._schedule_save()
+            self._refresh_grid()
+            
+        event.acceptProposedAction()
 
     def apply_theme(self, header_rgba, body_rgba) -> None:
         if header_rgba and body_rgba:

@@ -109,6 +109,30 @@ def get_data_dir() -> Path:
     dir_path.mkdir(parents=True, exist_ok=True)
     return dir_path
 
+def get_alarm_wav_path() -> Path:
+    """
+    Returns a stable, permanent path to alarm.wav inside the app data directory.
+
+    When running as a frozen one-file EXE, PyInstaller extracts bundled assets
+    to a *temporary* folder (sys._MEIPASS) that is deleted on exit.  Passing
+    such a path to winsound.PlaySound with SND_ASYNC is unreliable because
+    Windows keeps an internal handle open after PlaySound returns, and the file
+    may have been cleaned up by the time it's actually read.
+
+    Instead we copy alarm.wav into %APPDATA%\\widjett\\ once (or whenever the
+    bundled copy is newer), so the path is always predictable and writable.
+    """
+    dest = get_data_dir() / "alarm.wav"
+    try:
+        src = get_asset_path("alarm.wav")  # _MEIPASS when frozen, project dir otherwise
+        if src.exists() and not dest.exists():
+            import shutil
+            shutil.copy2(str(src), str(dest))
+    except Exception as e:
+        print(f"[WARN] Could not copy alarm.wav: {e}")
+    return dest
+
+
 DATA_FILE = get_data_dir() / "data.json"
 
 MONTHS = [
@@ -404,7 +428,14 @@ class FloatingWidget(QWidget):
         self._drag_pos   = QPoint()
         self._dragging   = False
 
+        self._minimized = False
+        for w in self._data_ref.get("widgets", []):
+            if w.get("id") == self._widget_id:
+                self._minimized = w.get("minimized", False)
+                break
+
         self._build_ui()
+        self._apply_minimized_state()
         self.move(x, y)
 
     # ── layout ────────────────────────────────────────────────────────────────
@@ -497,6 +528,12 @@ class FloatingWidget(QWidget):
         self._pin_btn.clicked.connect(self._toggle_pin)
         h.addWidget(self._pin_btn)
 
+        self._min_btn = QPushButton("—")
+        self._min_btn.setObjectName("PinBtn")
+        self._min_btn.setToolTip("Minimize")
+        self._min_btn.clicked.connect(self._toggle_minimize)
+        h.addWidget(self._min_btn)
+
         close_btn = QPushButton("✕")
         close_btn.setObjectName("CloseBtn")
         close_btn.setToolTip("Close")
@@ -575,18 +612,50 @@ class FloatingWidget(QWidget):
                     geom = screen.availableGeometry()
                     snap_dist = 25  # Snap threshold in pixels
                     
-                    # Snap horizontal
+                    # Snap horizontal to screen
                     if abs(new_pos.x() - geom.left()) < snap_dist:
                         new_pos.setX(geom.left())
                     elif abs(new_pos.x() + self.width() - geom.right()) < snap_dist:
-                        # +1 to account for right edge coordinate inclusive vs exclusive
                         new_pos.setX(geom.right() - self.width() + 1)
                         
-                    # Snap vertical
+                    # Snap vertical to screen
                     if abs(new_pos.y() - geom.top()) < snap_dist:
                         new_pos.setY(geom.top())
                     elif abs(new_pos.y() + self.height() - geom.bottom()) < snap_dist:
                         new_pos.setY(geom.bottom() - self.height() + 1)
+                        
+                    # Snap to other widgets
+                    for top_widget in QApplication.topLevelWidgets():
+                        if top_widget is not self and top_widget.isVisible() and isinstance(top_widget, FloatingWidget):
+                            other_rect = top_widget.frameGeometry()
+                            my_rect = self.frameGeometry()
+                            my_rect.moveTo(new_pos)
+                            
+                            overlap = 12  # Overlap to reduce the transparent margin gap
+                            
+                            # Horizontal snap
+                            if my_rect.bottom() + snap_dist > other_rect.top() and my_rect.top() - snap_dist < other_rect.bottom():
+                                if abs(my_rect.left() - other_rect.right()) < snap_dist:
+                                    new_pos.setX(other_rect.right() - overlap)
+                                elif abs(my_rect.right() - other_rect.left()) < snap_dist:
+                                    new_pos.setX(other_rect.left() - self.width() + overlap)
+                                elif abs(my_rect.left() - other_rect.left()) < snap_dist:
+                                    new_pos.setX(other_rect.left())
+                                elif abs(my_rect.right() - other_rect.right()) < snap_dist:
+                                    new_pos.setX(other_rect.right() - self.width())
+                                    
+                            my_rect.moveTo(new_pos)
+                            
+                            # Vertical snap
+                            if my_rect.right() + snap_dist > other_rect.left() and my_rect.left() - snap_dist < other_rect.right():
+                                if abs(my_rect.top() - other_rect.bottom()) < snap_dist:
+                                    new_pos.setY(other_rect.bottom() - overlap)
+                                elif abs(my_rect.bottom() - other_rect.top()) < snap_dist:
+                                    new_pos.setY(other_rect.top() - self.height() + overlap)
+                                elif abs(my_rect.top() - other_rect.top()) < snap_dist:
+                                    new_pos.setY(other_rect.top())
+                                elif abs(my_rect.bottom() - other_rect.bottom()) < snap_dist:
+                                    new_pos.setY(other_rect.bottom() - self.height())
                         
                 self.move(new_pos)
                 return True
@@ -603,12 +672,50 @@ class FloatingWidget(QWidget):
         for w in self._data_ref["widgets"]:
             if w.get("id") == self._widget_id:
                 w["x"], w["y"] = pos.x(), pos.y()
+                w["minimized"] = getattr(self, "_minimized", False)
                 break
         save_data(self._data_ref)
 
+    def _toggle_minimize(self) -> None:
+        self._minimized = not self._minimized
+        self._apply_minimized_state()
+        self._save_position()
+
+    def _apply_minimized_state(self) -> None:
+        if hasattr(self, '_content_widget'):
+            self._content_widget.setVisible(not self._minimized)
+            
+        if self._minimized:
+            if not hasattr(self, '_original_min_height'):
+                self._original_min_height = self.minimumHeight()
+            self.setMinimumHeight(0)
+        else:
+            if hasattr(self, '_original_min_height'):
+                self.setMinimumHeight(self._original_min_height)
+
+        if hasattr(self, '_min_btn'):
+            if self._minimized:
+                self._min_btn.setText("□")
+                self._min_btn.setToolTip("Restore")
+            else:
+                self._min_btn.setText("—")
+                self._min_btn.setToolTip("Minimize")
+            
+        self._apply_saved_colors() # refresh style if we want to change radii
+        if self._minimized and hasattr(self, '_title_bar'):
+            # override title bar style to have bottom radii when minimized
+            current_style = self._title_bar.styleSheet()
+            self._title_bar.setStyleSheet(current_style + " #TitleBar { border-bottom-left-radius: 16px; border-bottom-right-radius: 16px; border-bottom: none; }")
+            
+        self.adjustSize()
+
     # ── close ─────────────────────────────────────────────────────────────────
 
-    def _on_close(self) -> None:
+    def closeEvent(self, event) -> None:
+        if QApplication.instance().property("is_quitting"):
+            event.accept()
+            return
+            
         self._save_position()
         self._data_ref["widgets"] = [
             w for w in self._data_ref["widgets"]
@@ -616,6 +723,9 @@ class FloatingWidget(QWidget):
         ]
         save_data(self._data_ref)
         self.closed.emit(self)
+        super().closeEvent(event)
+
+    def _on_close(self) -> None:
         self.close()
 
     # ── content helpers ───────────────────────────────────────────────────────
@@ -737,11 +847,9 @@ class TimerWidget(FloatingWidget):
 
     @staticmethod
     def _play_alarm_sound(stop_evt: threading.Event) -> None:
-        if getattr(sys, 'frozen', False):
-            external = Path(sys.executable).parent / "alarm.wav"
-            custom = external if external.exists() else get_asset_path("alarm.wav")
-        else:
-            custom = get_asset_path("alarm.wav")
+        # Always use the stable APPDATA copy so SND_ASYNC + SND_LOOP work
+        # reliably in both dev mode and the frozen one-file EXE.
+        custom = get_alarm_wav_path()
         if custom.exists():
             try:
                 winsound.PlaySound(
@@ -777,6 +885,7 @@ class TimerWidget(FloatingWidget):
         self._last_fired_alarm_id = None
         self._last_fired_minute = -1
         self._editing_alarm_id = None
+        self._active_toast = None
 
         super().__init__("⏱  Timer & Alarm", widget_id, data_ref, x, y)
         self.setFixedWidth(380)
@@ -1189,6 +1298,13 @@ class TimerWidget(FloatingWidget):
         self._a_stop_btn.setText(f"🔕  Dismiss\n\n{alarm['hour']:02d}:{alarm['minute']:02d} - {alarm.get('label', 'Alarm')}")
         self._a_stop_btn.show()
         
+        if self._active_toast is not None:
+            self._active_toast.close()
+            
+        label = alarm.get('label', 'Alarm')
+        time_str = f"{alarm['hour']:02d}:{alarm['minute']:02d}"
+        self._active_toast = AlarmToast("⏰  Alarm", f"{time_str} - {label}", self._a_stop)
+
         threading.Thread(
             target=self._play_alarm_sound,
             args=(self._a_alarm_evt,),
@@ -1204,6 +1320,9 @@ class TimerWidget(FloatingWidget):
         self._a_stop_btn.hide()
         self._alarm_scroll.show()
         self._a_add_btn.show()
+        if self._active_toast is not None:
+            self._active_toast.close()
+            self._active_toast = None
 
     # ══════════════════════════════════════════════════════════════════════════
     #  TIMER TAB LOGIC (unchanged)
@@ -1259,6 +1378,11 @@ class TimerWidget(FloatingWidget):
         self._t_stop_alarm_btn.show()
         self._t_flash_count = 0
         self._t_flash_timer.start()
+        
+        if self._active_toast is not None:
+            self._active_toast.close()
+        self._active_toast = AlarmToast("⏱  Timer", "Time is up!", self._t_stop_alarm)
+        
         threading.Thread(
             target=self._play_alarm_sound,
             args=(self._t_alarm_evt,),
@@ -1277,6 +1401,9 @@ class TimerWidget(FloatingWidget):
         self._t_stop_alarm_btn.hide()
         self._t_start_btn.setEnabled(True)
         self._t_pause_btn.setEnabled(False)
+        if self._active_toast is not None:
+            self._active_toast.close()
+            self._active_toast = None
 
     def _t_flash(self) -> None:
         if self._t_flash_count >= 6:
@@ -2885,9 +3012,12 @@ class SmartNotesFloatingWidget(FloatingWidget):
                  x: int = 200, y: int = 200):
         super().__init__("📒  Smart Notes", widget_id, data_ref, x, y)
         self.setMinimumWidth(560)
-        self.setMinimumHeight(500)
+        self._original_min_height = 500
+        if not self._minimized:
+            self.setMinimumHeight(500)
         self.resize(560, 580)
         self._build_notes_ui()
+        self._apply_minimized_state()
 
     def _build_notes_ui(self) -> None:
         self._content_layout.setContentsMargins(0, 0, 0, 0)
@@ -3769,6 +3899,264 @@ class LocationDialog(QDialog):
         lay.addWidget(card)
 
 # ─────────────────────────────────────────────────────────────────────────────
+#  Alarm/Timer Toast Notification
+# ─────────────────────────────────────────────────────────────────────────────
+
+class AlarmToast(QWidget):
+    _MARGIN = 24
+
+    def __init__(self, title: str, subtitle: str, on_stop):
+        super().__init__(
+            None,
+            Qt.FramelessWindowHint
+            | Qt.Tool
+            | Qt.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        
+        self.on_stop = on_stop
+        self._build_ui(title, subtitle)
+        self._position_on_screen()
+        self.show()
+        self._force_topmost()
+
+    def _build_ui(self, title: str, subtitle: str) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+
+        card = QFrame()
+        card.setObjectName("AlarmToastCard")
+        card.setStyleSheet(
+            "QFrame#AlarmToastCard {"
+            "  background: qlineargradient("
+            "    x1:0, y1:0, x2:1, y2:1,"
+            "    stop:0 rgba(220, 60, 60, 230),"
+            "    stop:1 rgba(180, 40, 40, 225)"
+            "  );"
+            "  border: 1px solid rgba(255, 100, 100, 150);"
+            "  border-radius: 14px;"
+            "}"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(6)
+
+        # Title
+        title_lbl = QLabel(title)
+        title_lbl.setStyleSheet(
+            "font-size: 20px; font-weight: 800; color: white;"
+            " background: transparent; border: none;"
+        )
+        lay.addWidget(title_lbl)
+
+        # Subtitle
+        sub_lbl = QLabel(subtitle)
+        sub_lbl.setStyleSheet(
+            "font-size: 14px; color: rgba(255,255,255,200);"
+            " background: transparent; border: none;"
+        )
+        sub_lbl.setWordWrap(True)
+        lay.addWidget(sub_lbl)
+
+        # Button
+        stop_btn = QPushButton("🔕  Stop")
+        stop_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,40); border: 1px solid rgba(255,255,255,60); border-radius: 6px; color: white; font-weight: bold; padding: 6px; margin-top: 8px; }"
+            "QPushButton:hover { background: rgba(255,255,255,60); }"
+        )
+        stop_btn.clicked.connect(self._stop_clicked)
+        lay.addWidget(stop_btn)
+
+        outer.addWidget(card)
+        self.setFixedWidth(260)
+
+    def _position_on_screen(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen:
+            ag = screen.availableGeometry()
+        else:
+            ag = QApplication.desktop().availableGeometry()
+
+        self.adjustSize()
+        x = ag.right()  - self.width()  - self._MARGIN
+        y = ag.bottom() - self.height() - self._MARGIN
+        self.move(x, y)
+
+    def _force_topmost(self) -> None:
+        try:
+            import ctypes
+            import ctypes.wintypes
+            hwnd = int(self.winId())
+            HWND_TOPMOST   = -1
+            SWP_NOMOVE     = 0x0002
+            SWP_NOSIZE     = 0x0001
+            SWP_NOACTIVATE = 0x0010
+            SWP_SHOWWINDOW = 0x0040
+            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+            ctypes.windll.user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+        except Exception as e:
+            print(f"[AlarmToast] _force_topmost failed: {e}")
+
+    def _stop_clicked(self) -> None:
+        if self.on_stop:
+            self.on_stop()
+        self.close()
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Prayer Toast Notification
+# ─────────────────────────────────────────────────────────────────────────────
+
+class PrayerToast(QWidget):
+    """
+    A frameless, always-on-top overlay that appears in the bottom-right corner
+    of the primary screen when a prayer time arrives.  Auto-dismisses after
+    ~7 s with a soft fade-out.  No sound, no flashy animation.
+    """
+
+    # How long (ms) the toast stays fully visible before fading
+    _VISIBLE_MS  = 5500
+    # Duration (ms) of the fade-out phase
+    _FADE_MS     = 1500
+    # Fade step interval (ms)
+    _FADE_STEP   = 40
+    # Right / bottom margin from screen edge (px)
+    _MARGIN      = 24
+
+    def __init__(self, prayer_name: str, prayer_time: str):
+        super().__init__(
+            None,
+            Qt.FramelessWindowHint
+            | Qt.Tool
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setWindowOpacity(1.0)
+
+        self._build_ui(prayer_name, prayer_time)
+        self._position_on_screen()
+        self.show()
+        # Force the window to sit above ALL other windows (including other
+        # always-on-top windows) using the Win32 API directly.
+        self._force_topmost()
+
+        # After _VISIBLE_MS, start fading out
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setSingleShot(False)
+        self._fade_timer.timeout.connect(self._fade_step)
+        self._opacity = 1.0
+        self._fade_steps_total = self._FADE_MS // self._FADE_STEP
+        self._fade_step_count  = 0
+
+        QTimer.singleShot(self._VISIBLE_MS, self._start_fade)
+
+    def _build_ui(self, prayer_name: str, prayer_time: str) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+
+        card = QFrame()
+        card.setObjectName("PrayerToastCard")
+        card.setStyleSheet(
+            "QFrame#PrayerToastCard {"
+            "  background: qlineargradient("
+            "    x1:0, y1:0, x2:1, y2:1,"
+            "    stop:0 rgba(28, 26, 52, 230),"
+            "    stop:1 rgba(20, 20, 38, 225)"
+            "  );"
+            "  border: 1px solid rgba(157, 141, 245, 100);"
+            "  border-radius: 14px;"
+            "}"
+        )
+
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(6)
+
+        # Icon + header row
+        h_row = QHBoxLayout()
+        h_row.setSpacing(10)
+
+        icon_lbl = QLabel("🕌")
+        icon_lbl.setStyleSheet("font-size: 22px; background: transparent; border: none;")
+
+        title_lbl = QLabel("Prayer Time")
+        title_lbl.setStyleSheet(
+            f"font-size: 11px; font-weight: 700; letter-spacing: 2px;"
+            f" color: {C_TEXT_DIM}; background: transparent; border: none;"
+        )
+
+        h_row.addWidget(icon_lbl)
+        h_row.addWidget(title_lbl)
+        h_row.addStretch()
+        lay.addLayout(h_row)
+
+        # Prayer name
+        name_lbl = QLabel(prayer_name)
+        name_lbl.setStyleSheet(
+            f"font-size: 20px; font-weight: 800; color: {C_ACCENT};"
+            f" background: transparent; border: none;"
+        )
+        lay.addWidget(name_lbl)
+
+        # Time
+        time_lbl = QLabel(prayer_time)
+        time_lbl.setStyleSheet(
+            f"font-size: 13px; color: {C_TEXT_DIM};"
+            f" background: transparent; border: none;"
+        )
+        lay.addWidget(time_lbl)
+
+        outer.addWidget(card)
+        self.setFixedWidth(240)
+
+    def _position_on_screen(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen:
+            ag = screen.availableGeometry()
+        else:
+            ag = QApplication.desktop().availableGeometry()
+
+        self.adjustSize()
+        x = ag.right()  - self.width()  - self._MARGIN
+        y = ag.bottom() - self.height() - self._MARGIN
+        self.move(x, y)
+
+    def _force_topmost(self) -> None:
+        """Use ctypes/Win32 to pin this window above ALL other windows,
+        regardless of focus or other always-on-top applications."""
+        try:
+            import ctypes
+            import ctypes.wintypes
+            hwnd = int(self.winId())
+            HWND_TOPMOST   = -1
+            SWP_NOMOVE     = 0x0002
+            SWP_NOSIZE     = 0x0001
+            SWP_NOACTIVATE = 0x0010
+            SWP_SHOWWINDOW = 0x0040
+            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+            ctypes.windll.user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+        except Exception as e:
+            print(f"[PrayerToast] _force_topmost failed: {e}")
+
+    def _start_fade(self) -> None:
+        self._fade_step_count = 0
+        self._fade_timer.start(self._FADE_STEP)
+
+    def _fade_step(self) -> None:
+        self._fade_step_count += 1
+        progress = self._fade_step_count / max(1, self._fade_steps_total)
+        self._opacity = max(0.0, 1.0 - progress)
+        self.setWindowOpacity(self._opacity)
+        if self._opacity <= 0.0:
+            self._fade_timer.stop()
+            self.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 #  Prayer Times Widget
 # ─────────────────────────────────────────────────────────────────────────────
 class PrayerTimesWidget(FloatingWidget):
@@ -3782,6 +4170,12 @@ class PrayerTimesWidget(FloatingWidget):
         self.current_prayer = None
         self.next_prayer = None
         self.last_fetch_date = None
+
+        # Toast tracking — stores the name of the prayer whose toast was last shown
+        # so we don't re-show it every second once diff<=0.
+        self._toast_shown_for: str | None = None
+        self._reminder_shown_for: str | None = None
+        self._active_toast: PrayerToast | None = None
         
         self.prayer_names = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"]
         self._prayer_cards = {}
@@ -3796,6 +4190,7 @@ class PrayerTimesWidget(FloatingWidget):
             self._fetch_times()
             
         self._update_timer = QTimer(self)
+        self._update_timer.setTimerType(Qt.PreciseTimer)  # fires reliably even when app is not focused
         self._update_timer.timeout.connect(self._tick)
         self._update_timer.start(1000)
 
@@ -3984,6 +4379,16 @@ class PrayerTimesWidget(FloatingWidget):
                 c["name"].setStyleSheet(f"font-size:14px; color:{C_TEXT}; background:transparent; border:none;")
                 c["time"].setStyleSheet(f"font-size:14px; font-weight:bold; color:{C_TEXT}; background:transparent; border:none;")
 
+    def _show_prayer_toast(self, prayer_name: str, prayer_time: str) -> None:
+        """Creates and shows a PrayerToast for the given prayer."""
+        # Close any existing toast before showing a new one
+        if self._active_toast is not None:
+            try:
+                self._active_toast.close()
+            except Exception:
+                pass
+        self._active_toast = PrayerToast(prayer_name, prayer_time)
+
     def _update_countdown(self):
         if self.next_prayer:
             now = datetime.now()
@@ -3991,8 +4396,26 @@ class PrayerTimesWidget(FloatingWidget):
 
             diff = (nxt_dt - now).total_seconds()
             if diff <= 0:
-                self._calc_next()
+                # A prayer time has just arrived — show toast once per prayer
+                if self._toast_shown_for != nxt_name:
+                    self._toast_shown_for = nxt_name
+                    t_str = self.prayer_times.get(nxt_name, "")
+                    self._show_prayer_toast(nxt_name, t_str)
+                    # Advance to the next prayer only once (not every tick)
+                    self._calc_next()
+                # else: already shown, just wait — do NOT call _calc_next again
             else:
+                # 5-minute reminder toast
+                if diff <= 300 and self._reminder_shown_for != nxt_name:
+                    self._reminder_shown_for = nxt_name
+                    t_str = self.prayer_times.get(nxt_name, "")
+                    self._show_prayer_toast(f"{nxt_name} Reminder", f"{t_str} (in 5 mins)")
+
+                # Reset toast guard when we move to a future prayer
+                if self._toast_shown_for == nxt_name:
+                    self._toast_shown_for = None
+                if diff > 300 and self._reminder_shown_for == nxt_name:
+                    self._reminder_shown_for = None
                 h, rem = divmod(int(diff), 3600)
                 m, s = divmod(rem, 60)
                 t_str = f"{h}h {m}m {s}s" if h > 0 else f"{m}m {s}s"
@@ -4166,6 +4589,7 @@ class Launcher(QWidget):
             self.activateWindow()
 
     def _quit(self) -> None:
+        QApplication.instance().setProperty("is_quitting", True)
         save_data(self._data_ref)
         QApplication.quit()
 
@@ -4377,6 +4801,8 @@ class Launcher(QWidget):
             "keystrokes": KeystrokeWidget,
             "topography": TopographyWidget,
             "smartnotes": SmartNotesFloatingWidget,
+            "calendar":   CalendarWidget,
+            "prayer":     PrayerTimesWidget,
         }
         for entry in list(self._data_ref.get("widgets", [])):
             cls = TYPE_MAP.get(entry.get("type"))
@@ -4415,6 +4841,8 @@ class Launcher(QWidget):
                 (KeystrokeWidget,            "_keystroke_widget",  "_btn_keystroke",  "Keystroke Rhythm"),
                 (TopographyWidget,           "_topography_widget", "_btn_topography", "Desktop Topography"),
                 (SmartNotesFloatingWidget,   "_notes_widget",      "_btn_notes",      "Smart Notes"),
+                (CalendarWidget,             "_calendar_widget",   "_btn_calendar",   "Calendar"),
+                (PrayerTimesWidget,          "_prayer_widget",     "_btn_prayer",     "Prayer Times"),
             ]
             for rcls, attr, btn_attr, label in _restore_map:
                 if cls is rcls:
@@ -4453,8 +4881,7 @@ def _acquire_single_instance_mutex() -> object:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Windows startup registration  (HKCU — no admin required)
-# ─────────────────────────────────────────────────────────────────────────────
+#  Windows sbitchat─────────────────────────────────────────────────────
 
 _STARTUP_KEY  = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _STARTUP_NAME = "Widjett"
@@ -4535,6 +4962,13 @@ def main() -> None:
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    app.aboutToQuit.connect(lambda: app.setProperty("is_quitting", True))
+    
+    # Also hook into commitDataRequest for system shutdown (Windows restarts)
+    def on_commit_data(session_manager):
+        app.setProperty("is_quitting", True)
+    
+    app.commitDataRequest.connect(on_commit_data)
     app.setStyleSheet(GLOBAL_QSS)
 
     app_icon = QIcon(str(get_asset_path("logo.png")))
