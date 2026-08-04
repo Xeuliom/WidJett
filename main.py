@@ -60,6 +60,14 @@ except ImportError as _sn_err:
     _HAS_SMARTNOTES = False
     print(f"[WARN] SmartNotes not loaded: {_sn_err}")
 
+
+try:
+    from widgets.sysmonitor import SysMonitorWidget as _SysMonitorWidget
+    _HAS_SYSMONITOR = True
+except ImportError as _sysmon_err:
+    _HAS_SYSMONITOR = False
+    print(f"[WARN] SysMonitor not loaded: {_sysmon_err}")
+
 try:
     import requests as _requests
     _HAS_REQUESTS = True
@@ -4422,6 +4430,21 @@ class PrayerTimesWidget(FloatingWidget):
                 self._countdown_lbl.setText(f"Next: {nxt_name} in {t_str}")
 
 
+
+class SysMonitorFloatingWidget(FloatingWidget):
+    WIDGET_TYPE = "sysmonitor"
+    def __init__(self, widget_id: str, data_ref: dict, x: int = 200, y: int = 200):
+        super().__init__("💻  System Monitor", widget_id, data_ref, x, y)
+        self.setFixedWidth(380)
+        self._content_layout.setContentsMargins(12, 12, 12, 12)
+        if _HAS_SYSMONITOR:
+            self.mon = _SysMonitorWidget(self)
+            self.add_to_content(self.mon)
+        else:
+            lbl = QLabel("SysMonitor requires psutil.")
+            self.add_to_content(lbl)
+
+
 class Launcher(QWidget):
     def __init__(self, data_ref: dict):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
@@ -4442,6 +4465,7 @@ class Launcher(QWidget):
         self._keystroke_widget: KeystrokeWidget          | None = None
         self._topography_widget:TopographyWidget         | None = None
         self._notes_widget:     SmartNotesFloatingWidget | None = None
+        self._sysmonitor_widget:SysMonitorFloatingWidget | None = None
         self._calendar_widget:  CalendarWidget           | None = None
         self._prayer_widget:    PrayerTimesWidget        | None = None
 
@@ -4498,6 +4522,8 @@ class Launcher(QWidget):
             "📒  Smart Notes",       self._spawn_notes,     "#9d8df5")
         self._btn_calendar = self._make_launch_btn(
             "📅  Calendar",           self._spawn_calendar,   "#3b82f6")
+        self._btn_sysmonitor = self._make_launch_btn(
+            "💻  System Monitor",     self._spawn_sysmonitor, "#fb923c")
         self._btn_prayer = self._make_launch_btn(
             "🕌  Prayer Times",       self._spawn_prayer,     "#10b981")
 
@@ -4514,6 +4540,7 @@ class Launcher(QWidget):
         cv.addWidget(self._btn_clipboard)
         cv.addWidget(self._btn_notes)
         cv.addWidget(self._btn_calendar)
+        cv.addWidget(self._btn_sysmonitor)
         cv.addWidget(self._btn_prayer)
 
         # separator
@@ -4725,6 +4752,11 @@ class Launcher(QWidget):
             "_topography_widget", TopographyWidget,
             "_btn_topography", "Desktop Topography", "topography")
 
+    def _spawn_sysmonitor(self) -> None:
+        self._spawn_singleton(
+            "_sysmonitor_widget", SysMonitorFloatingWidget,
+            "_btn_sysmonitor", "System Monitor", "sysmonitor")
+
     def _spawn_notes(self)      -> None:
         self._spawn_singleton(
             "_notes_widget", SmartNotesFloatingWidget,
@@ -4776,6 +4808,7 @@ class Launcher(QWidget):
             (KeystrokeWidget,            "_keystroke_widget",  "_btn_keystroke"),
             (TopographyWidget,           "_topography_widget", "_btn_topography"),
             (SmartNotesFloatingWidget,   "_notes_widget",      "_btn_notes"),
+            (SysMonitorFloatingWidget,   "_sysmonitor_widget", "_btn_sysmonitor"),
             (CalendarWidget,             "_calendar_widget",   "_btn_calendar"),
             (PrayerTimesWidget,          "_prayer_widget",     "_btn_prayer"),
         ]
@@ -4801,6 +4834,7 @@ class Launcher(QWidget):
             "keystrokes": KeystrokeWidget,
             "topography": TopographyWidget,
             "smartnotes": SmartNotesFloatingWidget,
+            "sysmonitor": SysMonitorFloatingWidget,
             "calendar":   CalendarWidget,
             "prayer":     PrayerTimesWidget,
         }
@@ -4841,6 +4875,7 @@ class Launcher(QWidget):
                 (KeystrokeWidget,            "_keystroke_widget",  "_btn_keystroke",  "Keystroke Rhythm"),
                 (TopographyWidget,           "_topography_widget", "_btn_topography", "Desktop Topography"),
                 (SmartNotesFloatingWidget,   "_notes_widget",      "_btn_notes",      "Smart Notes"),
+                (SysMonitorFloatingWidget,   "_sysmonitor_widget", "_btn_sysmonitor", "System Monitor"),
                 (CalendarWidget,             "_calendar_widget",   "_btn_calendar",   "Calendar"),
                 (PrayerTimesWidget,          "_prayer_widget",     "_btn_prayer",     "Prayer Times"),
             ]

@@ -118,6 +118,17 @@ These files are created automatically on first run.
 
 ## 🔄 Changelog
 
+### v1.3.0 - System Monitor Dashboard *(2026-08-04)*
+
+#### 💻 System Monitor Widget
+- **New Widget**: Added a comprehensive System Monitor widget to track real-time system performance.
+- **Premium Dashboard UI**: Designed a compact, modern layout featuring circular progress rings (donut charts) for CPU, RAM, and Disk space.
+- **Core Heatmap**: Replaced bulky vertical bars with a dense, minimalist grid of blocks that light up based on individual core activity.
+- **Background Data Polling**: Offloaded all heavy `psutil` system sampling to a background `QThread` to ensure smooth, lag-free UI interactions.
+- **Accurate CPU Scaling**: Normalized process CPU usage by dividing by logical core count, providing true 0-100% metrics and ignoring the "System Idle Process" to match real resource usage.
+
+---
+
 ### v1.2.0 - UI Fixes & Prayer Times Launch *(2026-07-19)*
 
 #### 🕌 Prayer Times Widget — Now Live
