@@ -21,15 +21,18 @@ hidden = [
     'certifi', 'urllib3', 'charset_normalizer', 'idna',
     # stdlib modules used by new widgets
     'calendar', 'json', 'uuid',
+    # QR code pairing support
+    'qrcode', 'PIL', 'PIL.ImageQt',
 ]
 
 a = Analysis(
-    ['main.py'],
+    ['boot.py', 'main.py'],
     pathex=['.'],
     binaries=[],
     datas=[
         ('alarm.wav', '.'),
         ('logo.png',  '.'),
+        ('version.json', '.'),
         ('widgets',   'widgets'),
     ],
     hiddenimports=hidden,
@@ -40,7 +43,7 @@ a = Analysis(
         # GUI/Frameworks
         'tkinter', 'unittest', 'pydoc', 'doctest', 'difflib',
         'distutils', 'setuptools', 'pkg_resources',
-        'IPython', 'notebook', 'jupyter', 'matplotlib', 'numpy', 'pandas', 'scipy', 'PIL',
+        'IPython', 'notebook', 'jupyter', 'matplotlib', 'numpy', 'pandas', 'scipy',
         
         # Unused PyQt5 massive modules
         'PyQt5.QtNetwork', 'PyQt5.QtQml', 'PyQt5.QtSql', 'PyQt5.QtWebEngine', 

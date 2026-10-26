@@ -34,7 +34,9 @@ from PyQt5.QtWidgets import (
     QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QLineEdit, QTextEdit, QScrollArea, QFrame, QSizePolicy,
     QGridLayout, QDialog, QApplication, QToolButton, QSpacerItem,
+    QListWidget, QListWidgetItem, QCalendarWidget
 )
+import time
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  Persistence helpers
@@ -63,12 +65,37 @@ def _load_notes() -> list:
     return []
 
 
-def _save_notes_sync(notes: list) -> None:
+def _save_notes_sync(notes: list) -> list:
+    """
+    Saves notes to disk by merging in-memory notes with existing disk data.
+    Preserves task groups and notes modified/deleted by other widgets (like To-Do)
+    so they are never accidentally resurrected or overwritten.
+    """
     try:
+        disk_notes = _load_notes()
+        disk_map = {n["id"]: n for n in disk_notes if n.get("id")}
+        
+        for n in notes:
+            nid = n.get("id")
+            if not nid:
+                continue
+            if nid in disk_map:
+                existing = disk_map[nid]
+                # SmartNotes only manages non-task-group notes.
+                # If disk entry is a task group, preserve its disk state (deleted, title, color, etc.)
+                if existing.get("is_task_group", False):
+                    continue
+                disk_map[nid] = n
+            else:
+                disk_map[nid] = n
+                
+        merged = list(disk_map.values())
         with open(NOTES_FILE, "w", encoding="utf-8") as f:
-            json.dump(notes, f, indent=2, ensure_ascii=False)
+            json.dump(merged, f, indent=2, ensure_ascii=False)
+        return merged
     except Exception as e:
         print(f"[SmartNotes] Save error: {e}")
+        return notes
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -277,9 +304,11 @@ class NoteEditDialog(QDialog):
     Returns via .exec_() == QDialog.Accepted.
     Call .get_note() to retrieve the updated note dict.
     """
+    data_changed = pyqtSignal()
 
-    def __init__(self, note: dict | None = None, parent=None):
+    def __init__(self, note: dict | None = None, data_ref: dict = None, parent=None):
         super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog)
+        self._data_ref = data_ref if data_ref is not None else {}
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMinimumWidth(420)
         self.setMinimumHeight(380)
@@ -312,13 +341,7 @@ class NoteEditDialog(QDialog):
 
         self._card = QFrame()
         self._card.setObjectName("NoteDialogCard")
-        self._card.setStyleSheet(
-            "#NoteDialogCard {"
-            f"  background: rgba(18, 18, 30, 252);"
-            f"  border: 1px solid {_BORDER};"
-            "  border-radius: 18px;"
-            "}"
-        )
+        self._apply_theme()
         self._card.installEventFilter(self)
 
         vlay = QVBoxLayout(self._card)
@@ -340,36 +363,47 @@ class NoteEditDialog(QDialog):
         self._pin_btn.setCheckable(True)
         self._pin_btn.setChecked(self._note.get("pinned", False))
         self._pin_btn.setFixedHeight(28)
+        self._pin_btn.setAutoDefault(False)
         self._pin_btn.setStyleSheet(self._pin_btn_style(self._note.get("pinned", False)))
         self._pin_btn.toggled.connect(self._on_pin_toggled)
         hrow.addWidget(self._pin_btn)
+
+        # date picker button
+        due_date = self._note.get("due_date")
+        self._date_btn = QPushButton("🗓️  " + (due_date if due_date else "Date"))
+        self._date_btn.setFixedHeight(28)
+        self._date_btn.setAutoDefault(False)
+        self._date_btn.setStyleSheet(self._date_btn_style(bool(due_date)))
+        self._date_btn.clicked.connect(self._pick_date)
+        hrow.addWidget(self._date_btn)
 
         close_btn = QPushButton("✕")
         close_btn.setObjectName("NoteCloseBtn")
         close_btn.setFixedSize(28, 28)
         close_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none;"
-            f"  color: {_TEXT_DIM}; border-radius: 7px; font-size: 13px; }}"
+            f"QPushButton {{ background: transparent; border: none; "
+            f"color: {_TEXT_DIM}; border-radius: 7px; font-size: 14px; font-weight: 900; }}\n"
             f"QPushButton:hover {{ background: {_BTN_DANGER}; color: white; }}"
         )
+        close_btn.setAutoDefault(False)
         close_btn.clicked.connect(self.reject)
         hrow.addWidget(close_btn)
 
         vlay.addLayout(hrow)
 
+        scroll_style = (
+            "QScrollBar:vertical { border: none; background: transparent; width: 6px; margin: 0px; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,40); border-radius: 3px; min-height: 20px; }"
+            "QScrollBar::handle:vertical:hover { background: rgba(255,255,255,70); }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+        )
+
         # ── title input ──────────────────────────────────────────────────────
         self._title_edit = QLineEdit(self._note.get("title", ""))
         self._title_edit.setPlaceholderText("Title")
         self._title_edit.setStyleSheet(
-            f"QLineEdit {{"
-            f"  background: rgba(255,255,255,8);"
-            f"  border: 1px solid rgba(255,255,255,18);"
-            f"  border-radius: 10px; padding: 8px 12px;"
-            f"  color: {_TEXT}; font-size: 14px; font-weight: 600;"
-            f"}}"
-            f"QLineEdit:focus {{"
-            f"  border-color: {_ACCENT}; background: rgba(157,141,245,12);"
-            f"}}"
+            "QLineEdit { background: transparent; border: none; color: white; font-size: 20px; font-weight: 800; padding: 2px 4px; }"
+            "QLineEdit:focus { background: rgba(255,255,255,10); border-radius: 6px; }"
         )
         vlay.addWidget(self._title_edit)
 
@@ -377,19 +411,40 @@ class NoteEditDialog(QDialog):
         self._body_edit = QTextEdit()
         self._body_edit.setPlainText(self._note.get("body", ""))
         self._body_edit.setPlaceholderText("Take a note…")
-        self._body_edit.setMinimumHeight(140)
+        self._body_edit.setMinimumHeight(120)
         self._body_edit.setStyleSheet(
-            f"QTextEdit {{"
-            f"  background: rgba(255,255,255,6);"
-            f"  border: 1px solid rgba(255,255,255,15);"
-            f"  border-radius: 10px; padding: 10px;"
-            f"  color: {_TEXT}; font-size: 13px;"
-            f"}}"
-            f"QTextEdit:focus {{"
-            f"  border-color: {_ACCENT}; background: rgba(157,141,245,10);"
-            f"}}"
+            "QTextEdit { background: transparent; border: none; color: rgba(255,255,255,240); font-size: 14px; padding: 4px; }"
+            "QTextEdit:focus { background: rgba(255,255,255,10); border-radius: 6px; }"
+            + scroll_style
         )
         vlay.addWidget(self._body_edit, 1)
+
+        # ── contextual tasks ─────────────────────────────────────────────────
+        task_line = QFrame()
+        task_line.setFixedHeight(1)
+        task_line.setStyleSheet("background: rgba(255,255,255,30);")
+        vlay.addWidget(task_line)
+        
+        self._tasks_list = QListWidget()
+        self._tasks_list.setMaximumHeight(110)
+        self._tasks_list.setStyleSheet(
+            "QListWidget { background: transparent; border: none; outline: none; }"
+            "QListWidget::item { color: white; padding: 6px 4px; font-size: 13px; border-radius: 6px; }"
+            "QListWidget::item:hover { background: rgba(255,255,255,20); }"
+            + scroll_style
+        )
+        self._tasks_list.itemClicked.connect(self._toggle_task)
+        vlay.addWidget(self._tasks_list)
+        self._refresh_tasks()
+
+        self._task_input = QLineEdit()
+        self._task_input.setPlaceholderText("+ Add a task (Press Enter to add)")
+        self._task_input.setStyleSheet(
+            "QLineEdit { background: rgba(0,0,0,40); border: 1px solid rgba(255,255,255,20); border-radius: 8px; color: white; padding: 8px 12px; font-size: 13px; }"
+            "QLineEdit:focus { background: rgba(0,0,0,60); border-color: rgba(255,255,255,50); }"
+        )
+        self._task_input.returnPressed.connect(self._add_task)
+        vlay.addWidget(self._task_input)
 
         # ── colour palette ───────────────────────────────────────────────────
         vlay.addWidget(self._build_palette())
@@ -405,12 +460,14 @@ class NoteEditDialog(QDialog):
                 f"  border-radius: 9px; padding: 6px 14px; color: white; font-weight: 600; }}"
                 f"QPushButton:hover {{ background: rgba(235,70,70,220); }}"
             )
+            del_btn.setAutoDefault(False)
             del_btn.clicked.connect(self._on_delete)
             btn_row.addWidget(del_btn)
 
         btn_row.addStretch()
 
         cancel_btn = QPushButton("Cancel")
+        cancel_btn.setAutoDefault(False)
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
 
@@ -421,6 +478,7 @@ class NoteEditDialog(QDialog):
             f"  padding: 6px 18px; color: white; font-weight: 700; }}"
             f"QPushButton:hover {{ background: rgba(157,141,245,255); }}"
         )
+        save_btn.setAutoDefault(False)
         save_btn.clicked.connect(self._on_save)
         btn_row.addWidget(save_btn)
 
@@ -453,6 +511,16 @@ class NoteEditDialog(QDialog):
         h.addStretch()
         return container
 
+    def _apply_theme(self):
+        # We restore the generic dark background to match the app's overall theme
+        self._card.setStyleSheet(
+            "#NoteDialogCard {"
+            f"  background: {_BG};"
+            f"  border: 1px solid {_BORDER};"
+            "  border-radius: 18px;"
+            "}"
+        )
+
     def _swatch_style(self, hex_col: str, active: bool) -> str:
         border = f"2px solid white" if active else f"1px solid rgba(255,255,255,30)"
         return (
@@ -477,10 +545,27 @@ class NoteEditDialog(QDialog):
                 f"QPushButton:hover {{ background: {_BTN_HOVER}; color: white; }}"
             )
 
+    def _date_btn_style(self, has_date: bool) -> str:
+        if has_date:
+            return (
+                f"QPushButton {{ background: rgba(157,141,245,140);"
+                f"  border: 1px solid {_ACCENT}; border-radius: 8px;"
+                f"  padding: 0 10px; color: white; font-size: 11px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background: rgba(157,141,245,200); }}"
+            )
+        else:
+            return (
+                f"QPushButton {{ background: rgba(255,255,255,8);"
+                f"  border: 1px solid rgba(255,255,255,20); border-radius: 8px;"
+                f"  padding: 0 10px; color: {_TEXT_DIM}; font-size: 11px; }}"
+                f"QPushButton:hover {{ background: {_BTN_HOVER}; color: white; }}"
+            )
+
     # ── event handlers ────────────────────────────────────────────────────────
 
     def _pick_color(self, hex_col: str):
         self._note["color"] = hex_col
+        self._apply_theme()
         for c, btn in self._swatch_btns:
             btn.setStyleSheet(self._swatch_style(c, c == hex_col))
 
@@ -489,6 +574,48 @@ class NoteEditDialog(QDialog):
         self._pin_btn.setStyleSheet(self._pin_btn_style(checked))
         self._pin_btn.setText("📌 Pinned" if checked else "📌 Pin")
 
+    def _pick_date(self):
+        dlg = QDialog(self)
+        dlg.setWindowFlags(Qt.FramelessWindowHint | Qt.Popup)
+        dlg.setStyleSheet("""
+            QDialog { background-color: rgba(18,18,30,255); border: 1px solid rgba(255,255,255,30); border-radius: 8px; }
+            QCalendarWidget QWidget { alternate-background-color: rgba(255,255,255,5); background-color: rgba(18,18,30,255); }
+            QCalendarWidget QAbstractItemView:enabled { color: white; background-color: rgba(18,18,30,255); selection-background-color: #9d8df5; selection-color: white; }
+            QCalendarWidget QWidget#qt_calendar_navigationbar { background-color: rgba(30,28,52,255); }
+            QCalendarWidget QToolButton { color: white; background-color: transparent; }
+            QCalendarWidget QToolButton:hover { background-color: rgba(255,255,255,20); }
+            QCalendarWidget QMenu { background-color: #1e1c34; color: white; }
+            QCalendarWidget QSpinBox { background-color: transparent; color: white; selection-background-color: #9d8df5; }
+        """)
+        lay = QVBoxLayout(dlg)
+        
+        cal = QCalendarWidget()
+        lay.addWidget(cal)
+        
+        btn_row = QHBoxLayout()
+        clear_btn = QPushButton("Clear Date")
+        clear_btn.setStyleSheet("padding: 6px; border-radius: 4px; background: rgba(200,50,50,150); color: white;")
+        clear_btn.clicked.connect(lambda: dlg.done(2))
+        btn_row.addWidget(clear_btn)
+        
+        ok_btn = QPushButton("Set Date")
+        ok_btn.setStyleSheet(f"padding: 6px; border-radius: 4px; background: rgba(157,141,245,200); color: white;")
+        ok_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(ok_btn)
+        
+        lay.addLayout(btn_row)
+        
+        res = dlg.exec_()
+        if res == QDialog.Accepted:
+            date_str = cal.selectedDate().toString("yyyy-MM-dd")
+            self._note["due_date"] = date_str
+            self._date_btn.setText("🗓️  " + date_str)
+            self._date_btn.setStyleSheet(self._date_btn_style(True))
+        elif res == 2:
+            self._note["due_date"] = None
+            self._date_btn.setText("🗓️  Date")
+            self._date_btn.setStyleSheet(self._date_btn_style(False))
+
     def _on_save(self):
         self._note["title"]   = self._title_edit.text().strip()
         self._note["body"]    = self._body_edit.toPlainText().strip()
@@ -496,8 +623,52 @@ class NoteEditDialog(QDialog):
         self.accept()
 
     def _on_delete(self):
-        self._note["_deleted"] = True
+        self._note["deleted"] = True
+        self._note["updated"] = datetime.now().isoformat()
         self.accept()
+
+    def _refresh_tasks(self):
+        self._tasks_list.clear()
+        if not self._data_ref: return
+        todos = self._data_ref.get("todos", [])
+        filtered = [t for t in todos if t.get("note_id") == self._note["id"] and not t.get("deleted", False)]
+        for t in filtered:
+            item = QListWidgetItem(t.get("title", ""))
+            item.setData(Qt.UserRole, t.get("uuid"))
+            if t.get("done"):
+                item.setForeground(QColor(_TEXT_DIM))
+                f = item.font()
+                f.setStrikeOut(True)
+                item.setFont(f)
+            self._tasks_list.addItem(item)
+            
+    def _add_task(self):
+        title = self._task_input.text().strip()
+        if not title: return
+        if "todos" not in self._data_ref:
+            self._data_ref["todos"] = []
+        self._data_ref["todos"].append({
+            "title": title,
+            "description": "",
+            "done": False,
+            "uuid": str(uuid.uuid4()),
+            "updated_at": time.time(),
+            "note_id": self._note["id"]
+        })
+        self._task_input.clear()
+        self._refresh_tasks()
+        self.data_changed.emit()
+
+    def _toggle_task(self, item):
+        task_uuid = item.data(Qt.UserRole)
+        todos = self._data_ref.get("todos", [])
+        for t in todos:
+            if t.get("uuid") == task_uuid:
+                t["done"] = not t.get("done", False)
+                t["updated_at"] = time.time()
+                break
+        self._refresh_tasks()
+        self.data_changed.emit()
 
     def get_note(self) -> dict:
         return self._note
@@ -535,6 +706,7 @@ class SmartNotesWidget(QWidget):
     All notes are auto-saved to <APPDATA>/widjett/notes.json.
     No external dependencies — uses only PyQt5 + stdlib.
     """
+    data_changed = pyqtSignal()
 
     # ── constants ─────────────────────────────────────────────────────────────
 
@@ -543,8 +715,9 @@ class SmartNotesWidget(QWidget):
     _CARD_HEIGHT        = 140
     _GRID_SPACING       = 10
 
-    def __init__(self, parent=None):
+    def __init__(self, data_ref=None, parent=None):
         super().__init__(parent)
+        self._data_ref = data_ref if data_ref is not None else {}
         self._notes: list[dict] = _load_notes()
         self._save_timer        = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -611,7 +784,7 @@ class SmartNotesWidget(QWidget):
             f"    stop:0 {_ACCENT}, stop:1 #7c6af7);"
             f"  border: none; border-radius: 16px;"
             f"  color: white; font-size: 20px; font-weight: 700;"
-            f"  padding: 0; line-height: 1;"
+            f"  padding: 0;"
             f"}}"
             f"QPushButton:hover {{"
             f"  background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
@@ -657,7 +830,7 @@ class SmartNotesWidget(QWidget):
         )
         self._empty_lbl.setAlignment(Qt.AlignCenter)
         self._empty_lbl.setStyleSheet(
-            f"color: {_TEXT_DIM}; font-size: 13px; line-height: 1.8;"
+            f"color: {_TEXT_DIM}; font-size: 13px;"
             " background: transparent;"
         )
         self._empty_lbl.hide()
@@ -683,7 +856,7 @@ class SmartNotesWidget(QWidget):
 
     def _visible_notes(self) -> list[dict]:
         q = self._search_box.text().strip().lower()
-        notes = list(self._notes)
+        notes = [n for n in self._notes if not n.get("deleted", False) and not n.get("is_task_group", False)]
         # pinned first
         pinned   = [n for n in notes if n.get("pinned")]
         unpinned = [n for n in notes if not n.get("pinned")]
@@ -775,7 +948,8 @@ class SmartNotesWidget(QWidget):
         # Add a stretch column at the end so cards pack to the left instead of spreading out
         self._grid_layout.setColumnStretch(cols, 1)
 
-        total = len(self._notes)
+        all_non_task = [n for n in self._notes if not n.get("deleted", False) and not n.get("is_task_group", False)]
+        total = len(all_non_task)
         shown = len(visible)
         q     = self._search_box.text().strip()
         if q:
@@ -793,33 +967,62 @@ class SmartNotesWidget(QWidget):
     def _on_search_changed(self, text: str):
         self._refresh_grid()
 
+    def reload_notes(self):
+        self._notes = _load_notes()
+        self._refresh_grid()
+
     # ── note CRUD ─────────────────────────────────────────────────────────────
 
     def _new_note(self):
-        dlg = NoteEditDialog(parent=self)
+        self._notes = _load_notes()
+        dlg = NoteEditDialog(data_ref=self._data_ref, parent=self)
+        dlg.data_changed.connect(self.data_changed.emit)
         if dlg.exec_() == QDialog.Accepted:
             note = dlg.get_note()
-            if not note.get("_deleted"):
+            if not note.get("deleted", False):
                 self._notes.append(note)
-                self._schedule_save()
+                self._notes = _save_notes_sync(self._notes)
+                self.data_changed.emit()
                 self._refresh_grid()
+            else:
+                # Cleanup tasks if created then immediately deleted
+                if "todos" in self._data_ref:
+                    for t in self._data_ref["todos"]:
+                        if t.get("note_id") == note.get("id"):
+                            t["deleted"] = True
+                            t["updated_at"] = time.time()
+                    self.data_changed.emit()
 
     def _open_edit_dialog(self, note_id: str):
+        self._notes = _load_notes()
         note = next((n for n in self._notes if n["id"] == note_id), None)
         if note is None:
             return
 
-        dlg = NoteEditDialog(note=note, parent=self)
+        dlg = NoteEditDialog(note=note, data_ref=self._data_ref, parent=self)
+        dlg.data_changed.connect(self.data_changed.emit)
         if dlg.exec_() == QDialog.Accepted:
             updated = dlg.get_note()
-            if updated.get("_deleted"):
-                self._notes = [n for n in self._notes if n["id"] != note_id]
+            if updated.get("deleted", False):
+                for i, n in enumerate(self._notes):
+                    if n["id"] == note_id:
+                        self._notes[i] = updated
+                        break
+                # Cascade delete to tasks
+                if "todos" in self._data_ref:
+                    for t in self._data_ref["todos"]:
+                        if t.get("note_id") == note_id:
+                            t["deleted"] = True
+                            t["updated_at"] = time.time()
+                self._notes = _save_notes_sync(self._notes)
+                self.data_changed.emit()
             else:
                 for i, n in enumerate(self._notes):
                     if n["id"] == note_id:
                         self._notes[i] = updated
                         break
-            self._schedule_save()
+                self._notes = _save_notes_sync(self._notes)
+                self.data_changed.emit()
             self._refresh_grid()
 
     # ── auto-save (debounced + threaded) ──────────────────────────────────────
@@ -853,7 +1056,8 @@ class SmartNotesWidget(QWidget):
             " background: transparent;"
         )
         # re-render count
-        total = len(self._notes)
+        all_non_task = [n for n in self._notes if not n.get("deleted", False) and not n.get("is_task_group", False)]
+        total = len(all_non_task)
         s = "note" if total == 1 else "notes"
         q = self._search_box.text().strip()
         if q:
@@ -933,7 +1137,7 @@ class SmartNotesWidget(QWidget):
                 f"  background: rgba({hr[0]}, {hr[1]}, {hr[2]}, 220);"
                 f"  border: none; border-radius: 16px;"
                 f"  color: white; font-size: 20px; font-weight: 700;"
-                f"  padding: 0; line-height: 1;"
+                f"  padding: 0;"
                 f"}}"
                 f"QPushButton:hover {{"
                 f"  background: rgba({hr[0]}, {hr[1]}, {hr[2]}, 180);"

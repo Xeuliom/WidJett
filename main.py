@@ -76,6 +76,22 @@ except ImportError:
     _HAS_REQUESTS = False
     print("[WARN] requests not installed — Prayer Times widget will not work. Run: pip install requests")
 
+try:
+    from sync_server import SyncServer as _SyncServer
+    _HAS_SYNC_SERVER = True
+except ImportError as _ss_err:
+    _HAS_SYNC_SERVER = False
+    print(f"[WARN] Sync server not loaded: {_ss_err}")
+
+try:
+    import qrcode as _qrcode
+    import io as _io
+    _HAS_QRCODE = True
+except ImportError:
+    _HAS_QRCODE = False
+
+import uuid as _uuid_mod
+
 
 # ── High-DPI flags MUST be set BEFORE QApplication is created ────────────────
 from PyQt5.QtCore import Qt
@@ -91,11 +107,11 @@ from PyQt5.QtWidgets import (
     QCheckBox, QTabWidget, QColorDialog, QComboBox, QGridLayout,
 )
 from PyQt5.QtCore import (
-    QTimer, QPoint, pyqtSignal, QEvent, QSize,
+    QTimer, QPoint, pyqtSignal, QEvent, QSize, QObject,
 )
 from PyQt5.QtGui import (
     QIcon, QColor, QPixmap, QCursor, QPainter, QPen, QBrush, QFont,
-    QLinearGradient,
+    QLinearGradient, QImage,
 )
 from PyQt5.QtWidgets import (
     QProgressBar, QScrollArea, QToolTip, QStackedWidget
@@ -152,10 +168,28 @@ def load_data() -> dict:
     if DATA_FILE.exists():
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+        except Exception:
+            data = {"widgets": [], "todos": []}
+    else:
+        data = {"widgets": [], "todos": []}
+    # ── UUID migration — add uuid + updated_at to any todo that lacks them ──
+    changed = False
+    now_ts = time.time()
+    for todo in data.get("todos", []):
+        if not todo.get("uuid"):
+            todo["uuid"] = str(_uuid_mod.uuid4())
+            changed = True
+        if not todo.get("updated_at"):
+            todo["updated_at"] = now_ts
+            changed = True
+    if changed:
+        try:
+            with open(DATA_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
         except Exception:
             pass
-    return {"widgets": [], "todos": []}
+    return data
 
 def save_data(data: dict) -> None:
     try:
@@ -220,8 +254,8 @@ QPushButton {{
     color: {C_TEXT};
     border: 1px solid rgba(255,255,255,18);
     border-radius: 9px;
-    padding: 5px 14px;
-    font-size: 12px;
+    padding: 7px 16px;
+    font-size: 13px;
     font-weight: 500;
 }}
 QPushButton:hover   {{ background: {C_BTN_HOVER};  border-color: {C_ACCENT}; }}
@@ -245,6 +279,7 @@ QPushButton:disabled {{ color: {C_TEXT_DIM}; background: rgba(255,255,255,4); bo
 
 /* ── clock ──────────────────────────────────── */
 #ClockDisplay {{
+    font-family: "Consolas", "Courier New", monospace;
     font-size: 48px;
     font-weight: 800;
     letter-spacing: 3px;
@@ -262,6 +297,7 @@ QPushButton:disabled {{ color: {C_TEXT_DIM}; background: rgba(255,255,255,4); bo
 
 /* ── timer ──────────────────────────────────── */
 #TimerDisplay {{
+    font-family: "Consolas", "Courier New", monospace;
     font-size: 58px;
     font-weight: 800;
     letter-spacing: 4px;
@@ -269,6 +305,7 @@ QPushButton:disabled {{ color: {C_TEXT_DIM}; background: rgba(255,255,255,4); bo
     qproperty-alignment: AlignCenter;
 }}
 #TimerDisplayAlert {{
+    font-family: "Consolas", "Courier New", monospace;
     font-size: 58px;
     font-weight: 800;
     letter-spacing: 4px;
@@ -418,9 +455,12 @@ class FloatingWidget(QWidget):
     """
 
     closed = pyqtSignal(object)
+    data_changed = pyqtSignal()
+    local_data_changed = pyqtSignal()
 
     # Set by Launcher after creation so all widgets can show the hub
     show_hub: object = None
+    request_spawn_widget = pyqtSignal(str)
 
     def __init__(self, title: str, widget_id: str, data_ref: dict,
                  x: int = 200, y: int = 200, parent=None):
@@ -624,7 +664,7 @@ class FloatingWidget(QWidget):
                     if abs(new_pos.x() - geom.left()) < snap_dist:
                         new_pos.setX(geom.left())
                     elif abs(new_pos.x() + self.width() - geom.right()) < snap_dist:
-                        new_pos.setX(geom.right() - self.width() + 1)
+                        new_pos.setX(geom.right() - self.width())
                         
                     # Snap vertical to screen
                     if abs(new_pos.y() - geom.top()) < snap_dist:
@@ -671,6 +711,10 @@ class FloatingWidget(QWidget):
                 self._dragging = False
                 self._save_position()
                 return True
+            elif event.type() == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
+                self._dragging = False
+                self._toggle_minimize()
+                return True
         return super().eventFilter(obj, event)
 
     # ── persistence ───────────────────────────────────────────────────────────
@@ -689,6 +733,10 @@ class FloatingWidget(QWidget):
         self._apply_minimized_state()
         self._save_position()
 
+    def unminimize(self) -> None:
+        if getattr(self, '_minimized', False):
+            self._toggle_minimize()
+
     def _apply_minimized_state(self) -> None:
         if hasattr(self, '_content_widget'):
             self._content_widget.setVisible(not self._minimized)
@@ -696,10 +744,15 @@ class FloatingWidget(QWidget):
         if self._minimized:
             if not hasattr(self, '_original_min_height'):
                 self._original_min_height = self.minimumHeight()
+            if not hasattr(self, '_original_max_height'):
+                self._original_max_height = self.maximumHeight()
             self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)  # QWIDGETSIZE_MAX — remove any cap
         else:
             if hasattr(self, '_original_min_height'):
                 self.setMinimumHeight(self._original_min_height)
+            if hasattr(self, '_original_max_height'):
+                self.setMaximumHeight(self._original_max_height)
 
         if hasattr(self, '_min_btn'):
             if self._minimized:
@@ -714,8 +767,17 @@ class FloatingWidget(QWidget):
             # override title bar style to have bottom radii when minimized
             current_style = self._title_bar.styleSheet()
             self._title_bar.setStyleSheet(current_style + " #TitleBar { border-bottom-left-radius: 16px; border-bottom-right-radius: 16px; border-bottom: none; }")
-            
-        self.adjustSize()
+
+        if self._minimized:
+            # Explicitly collapse to title bar height — adjustSize() alone is
+            # unreliable on some Windows DPI / scaling configurations and can
+            # leave the window at its previous large size.
+            title_bar_h = self._title_bar.height() if hasattr(self, '_title_bar') else 36
+            outer_margins = self.layout().contentsMargins() if self.layout() else None
+            v_margin = (outer_margins.top() + outer_margins.bottom()) if outer_margins else 16
+            self.resize(self.width(), title_bar_h + v_margin)
+        else:
+            self.adjustSize()
 
     # ── close ─────────────────────────────────────────────────────────────────
 
@@ -790,7 +852,6 @@ ALARMS_FILE = get_data_dir() / "alarms.json"
 def _load_alarms() -> list:
     try:
         if ALARMS_FILE.exists():
-            import json
             with open(ALARMS_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
     except Exception:
@@ -799,7 +860,6 @@ def _load_alarms() -> list:
 
 def _save_alarms(alarms: list) -> None:
     try:
-        import json
         with open(ALARMS_FILE, "w", encoding="utf-8") as f:
             json.dump(alarms, f, indent=2)
     except Exception as e:
@@ -1045,7 +1105,7 @@ class TimerWidget(FloatingWidget):
         top_row.addStretch()
         self._a_add_btn = QPushButton("＋ Add Alarm")
         self._a_add_btn.setStyleSheet(
-            f"QPushButton{{background:rgba(157,141,245,180); border:1px solid {{C_ACCENT}};"
+            f"QPushButton{{background:rgba(157,141,245,180); border:1px solid {C_ACCENT};"
             f"border-radius:6px; padding:4px 12px; font-weight:bold;}}"
             f"QPushButton:hover{{background:rgba(157,141,245,220);}}"
         )
@@ -1147,6 +1207,8 @@ class TimerWidget(FloatingWidget):
                 item.widget().deleteLater()
 
         for alarm in self._alarms:
+            if alarm.get('deleted', False):
+                continue
             card = QFrame()
             card.setStyleSheet(
                 f"QFrame{{background:rgba(255,255,255,8); border:1px solid rgba(255,255,255,15); border-radius:8px;}}"
@@ -1164,7 +1226,12 @@ class TimerWidget(FloatingWidget):
             if not lbl_text:
                 lbl_text = "Alarm"
             
-            days = alarm.get('days', [])
+            days_raw = alarm.get('days', [])
+            # Support both list format (desktop) and integer bitmask (Android sync)
+            if isinstance(days_raw, int):
+                days = [i for i in range(7) if days_raw & (1 << i)]
+            else:
+                days = days_raw if days_raw else []
             if not days:
                 days_text = "Once"
             elif len(days) == 7:
@@ -1197,7 +1264,7 @@ class TimerWidget(FloatingWidget):
             del_btn.clicked.connect(lambda checked, aid=alarm['id']: self._a_delete(aid))
             
             toggle_cb = QCheckBox()
-            toggle_cb.setChecked(alarm.get('active', True))
+            toggle_cb.setChecked(alarm.get('active', alarm.get('enabled', True)))
             toggle_cb.setStyleSheet(
                 "QCheckBox::indicator { width: 34px; height: 18px; }"
                 "QCheckBox::indicator:unchecked { image: none; border-radius: 9px; background: rgba(255,255,255,30); border: 1px solid rgba(255,255,255,40); }"
@@ -1228,24 +1295,37 @@ class TimerWidget(FloatingWidget):
         self._a_hour_spin.setValue(alarm.get('hour', 0))
         self._a_min_spin.setValue(alarm.get('minute', 0))
         self._a_label_edit.setText(alarm.get('label', ''))
-        days = alarm.get('days', [])
+        days_raw = alarm.get('days', [])
+        # Handle both list format (desktop) and integer bitmask (Android)
+        if isinstance(days_raw, int):
+            days = [i for i in range(7) if days_raw & (1 << i)]
+        else:
+            days = days_raw if days_raw else []
         for i, btn in enumerate(self._day_btns):
             btn.setChecked(i in days)
         self._alarm_stack.setCurrentIndex(1)
 
     def _a_delete(self, aid: str) -> None:
-        self._alarms = [a for a in self._alarms if a['id'] != aid]
+        for a in self._alarms:
+            if a['id'] == aid:
+                a['deleted'] = True
+                a['updated_at'] = time.time()
         _save_alarms(self._alarms)
         self._refresh_alarm_list()
+        self.local_data_changed.emit()
 
     def _a_toggle(self, aid: str, active: bool) -> None:
         for a in self._alarms:
             if a['id'] == aid:
                 a['active'] = active
+                a['enabled'] = active
+                a['updated_at'] = time.time()
         _save_alarms(self._alarms)
+        self.local_data_changed.emit()
 
     def _a_save(self) -> None:
         days = [i for i, btn in enumerate(self._day_btns) if btn.isChecked()]
+        now_ts = time.time()
         if self._editing_alarm_id:
             # Edit existing
             for a in self._alarms:
@@ -1255,16 +1335,21 @@ class TimerWidget(FloatingWidget):
                     a['label'] = self._a_label_edit.text().strip()
                     a['days'] = days
                     a['active'] = True
+                    a['enabled'] = True
+                    a['deleted'] = False
+                    a['updated_at'] = now_ts
         else:
             # New alarm
-            import uuid
             self._alarms.append({
-                'id': str(uuid.uuid4()),
+                'id': str(_uuid_mod.uuid4()),
                 'hour': self._a_hour_spin.value(),
                 'minute': self._a_min_spin.value(),
                 'label': self._a_label_edit.text().strip(),
                 'days': days,
-                'active': True
+                'active': True,
+                'enabled': True,
+                'deleted': False,
+                'updated_at': now_ts
             })
         
         # Sort by hour, then minute
@@ -1272,6 +1357,7 @@ class TimerWidget(FloatingWidget):
         _save_alarms(self._alarms)
         self._alarm_stack.setCurrentIndex(0)
         self._refresh_alarm_list()
+        self.local_data_changed.emit()
 
     def _a_poll(self) -> None:
         now = datetime.now()
@@ -1280,10 +1366,17 @@ class TimerWidget(FloatingWidget):
         cur_w = now.weekday()
 
         for a in self._alarms:
-            if not a.get('active', False):
+            if a.get('deleted', False):
+                continue
+            if not a.get('active', a.get('enabled', False)):
                 continue
             if a['hour'] == cur_h and a['minute'] == cur_m:
-                days = a.get('days', [])
+                days_raw = a.get('days', [])
+                # Handle both list format (desktop) and integer bitmask (Android)
+                if isinstance(days_raw, int):
+                    days = [i for i in range(7) if days_raw & (1 << i)]
+                else:
+                    days = days_raw if days_raw else []
                 if not days or cur_w in days:
                     # Time and day match
                     if self._last_fired_alarm_id == a['id'] and self._last_fired_minute == cur_m:
@@ -1296,8 +1389,11 @@ class TimerWidget(FloatingWidget):
                     if not days:
                         # One time alarm, turn off
                         a['active'] = False
+                        a['enabled'] = False
+                        a['updated_at'] = time.time()
                         _save_alarms(self._alarms)
                         self._refresh_alarm_list()
+                        self.local_data_changed.emit()
 
     def _a_fire_alarm(self, alarm: dict) -> None:
         self._a_alarm_evt.clear()
@@ -1331,6 +1427,10 @@ class TimerWidget(FloatingWidget):
         if self._active_toast is not None:
             self._active_toast.close()
             self._active_toast = None
+
+    def reload_alarms(self) -> None:
+        self._alarms = _load_alarms()
+        self._refresh_alarm_list()
 
     # ══════════════════════════════════════════════════════════════════════════
     #  TIMER TAB LOGIC (unchanged)
@@ -1439,14 +1539,173 @@ class TimerWidget(FloatingWidget):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+#  Notes / Groups Persistence Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def load_notes_file() -> list:
+    notes_file = get_data_dir() / "notes.json"
+    if notes_file.exists():
+        try:
+            with open(notes_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+    return []
+
+def save_notes_file(notes: list) -> None:
+    notes_file = get_data_dir() / "notes.json"
+    try:
+        with open(notes_file, "w", encoding="utf-8") as f:
+            json.dump(notes, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print(f"[Notes] Save error: {e}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Create / Rename Task Group Dialog
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CreateGroupDialog(QDialog):
+    def __init__(self, initial_name: str = "", initial_color: str = None, title_text: str = "📁  New Task Group", parent=None):
+        super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMinimumWidth(360)
+        self._selected_color = initial_color or C_ACCENT
+        self._swatches = [
+            ("#9d8df5", "Violet"),
+            ("#5dd6b5", "Teal"),
+            ("#f472b6", "Pink"),
+            ("#60a5fa", "Blue"),
+            ("#f59e0b", "Amber"),
+            ("#a78bfa", "Purple")
+        ]
+        self._build_ui(title_text, initial_name)
+
+    def _build_ui(self, title_text: str, initial_name: str) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+
+        card = QFrame()
+        card.setObjectName("DialogCard")
+        card.setStyleSheet(f"""
+            QFrame#DialogCard {{
+                background-color: #141424;
+                border: 1px solid rgba(255, 255, 255, 25);
+                border-radius: 14px;
+            }}
+        """)
+        vlay = QVBoxLayout(card)
+        vlay.setContentsMargins(20, 18, 20, 18)
+        vlay.setSpacing(14)
+
+        hdr = QLabel(title_text)
+        hdr.setStyleSheet(f"font-size:15px; font-weight:800; color:{C_TEXT}; background: transparent;")
+        vlay.addWidget(hdr)
+
+        self._name_edit = QLineEdit(initial_name)
+        self._name_edit.setPlaceholderText("Group name (e.g. Work, Shopping, Personal)…")
+        self._name_edit.setFocusPolicy(Qt.StrongFocus)
+        self._name_edit.returnPressed.connect(self.accept)
+        self._name_edit.setStyleSheet(f"""
+            QLineEdit {{
+                border-radius: 8px;
+                padding: 7px 12px;
+                background: rgba(255, 255, 255, 10);
+                border: 1px solid rgba(255, 255, 255, 22);
+                color: {C_TEXT};
+                font-size: 13px;
+            }}
+            QLineEdit:focus {{
+                border-color: {C_ACCENT};
+                background: rgba(157, 141, 245, 18);
+            }}
+        """)
+        vlay.addWidget(self._name_edit)
+
+        color_lbl = QLabel("Color Accent:")
+        color_lbl.setStyleSheet(f"font-size:12px; font-weight:600; color:{C_TEXT_DIM}; background: transparent;")
+        vlay.addWidget(color_lbl)
+
+        swatch_row = QHBoxLayout()
+        swatch_row.setSpacing(8)
+        self._swatch_btns = []
+        for hex_col, _ in self._swatches:
+            btn = QPushButton()
+            btn.setFixedSize(28, 28)
+            btn.setCursor(Qt.PointingHandCursor)
+            is_sel = (hex_col.lower() == self._selected_color.lower())
+            border = "2px solid white" if is_sel else "1px solid rgba(255,255,255,30)"
+            btn.setStyleSheet(f"background: {hex_col}; border: {border}; border-radius: 14px;")
+            btn.clicked.connect(lambda _, c=hex_col: self._pick_color(c))
+            swatch_row.addWidget(btn)
+            self._swatch_btns.append((hex_col, btn))
+        swatch_row.addStretch()
+        vlay.addLayout(swatch_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(255, 255, 255, 10);
+                border: 1px solid rgba(255, 255, 255, 20);
+                border-radius: 7px;
+                padding: 6px 16px;
+                color: {C_TEXT_DIM};
+                font-size: 12px;
+            }}
+            QPushButton:hover {{
+                background: rgba(255, 255, 255, 20);
+                color: white;
+            }}
+        """)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QPushButton("Done")
+        save_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {C_ACCENT};
+                border: none;
+                font-weight: 700;
+                color: white;
+                padding: 6px 18px;
+                border-radius: 7px;
+                font-size: 12px;
+            }}
+            QPushButton:hover {{
+                background: rgba(157, 141, 245, 230);
+            }}
+        """)
+        save_btn.clicked.connect(self.accept)
+        btn_row.addWidget(save_btn)
+        vlay.addLayout(btn_row)
+
+        outer.addWidget(card)
+
+    def _pick_color(self, hex_col: str):
+        self._selected_color = hex_col
+        for c, btn in self._swatch_btns:
+            border = "2px solid white" if c.lower() == hex_col.lower() else "1px solid rgba(255,255,255,30)"
+            btn.setStyleSheet(f"background: {c}; border: {border}; border-radius: 14px;")
+
+    def get_values(self):
+        return self._name_edit.text().strip(), self._selected_color
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 #  Edit Task Dialog
 # ─────────────────────────────────────────────────────────────────────────────
 
 class EditTaskDialog(QDialog):
-    def __init__(self, title: str = "", description: str = "", parent=None):
+    def __init__(self, title: str = "", description: str = "", groups: list = None, curr_note_id: str = None, parent=None):
         super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMinimumWidth(380)
+        self._groups = groups or []
+        self._curr_note_id = curr_note_id
         self._build_ui(title, description)
 
     def _build_ui(self, title: str, description: str) -> None:
@@ -1455,12 +1714,19 @@ class EditTaskDialog(QDialog):
 
         card = QFrame()
         card.setObjectName("DialogCard")
+        card.setStyleSheet(f"""
+            QFrame#DialogCard {{
+                background-color: #141424;
+                border: 1px solid rgba(255, 255, 255, 25);
+                border-radius: 14px;
+            }}
+        """)
         vlay = QVBoxLayout(card)
-        vlay.setContentsMargins(16, 14, 16, 14)
-        vlay.setSpacing(10)
+        vlay.setContentsMargins(18, 16, 18, 16)
+        vlay.setSpacing(12)
 
         hdr = QLabel("✏️  Edit Task")
-        hdr.setStyleSheet(f"font-size:14px; font-weight:700; color:{C_TEXT};")
+        hdr.setStyleSheet(f"font-size:14px; font-weight:700; color:{C_TEXT}; background: transparent;")
         vlay.addWidget(hdr)
 
         form = QFormLayout()
@@ -1470,25 +1736,356 @@ class EditTaskDialog(QDialog):
         self._title_edit = QLineEdit(title)
         self._title_edit.setPlaceholderText("Task title…")
         self._title_edit.setFocusPolicy(Qt.StrongFocus)
-        form.addRow("Title:", self._title_edit)
+        self._title_edit.setStyleSheet(f"""
+            QLineEdit {{
+                border-radius: 7px;
+                padding: 6px 10px;
+                background: rgba(255, 255, 255, 10);
+                border: 1px solid rgba(255, 255, 255, 22);
+                color: {C_TEXT};
+            }}
+            QLineEdit:focus {{
+                border-color: {C_ACCENT};
+                background: rgba(157, 141, 245, 15);
+            }}
+        """)
+        lbl_t = QLabel("Title:")
+        lbl_t.setStyleSheet(f"color: {C_TEXT_DIM}; background: transparent;")
+        form.addRow(lbl_t, self._title_edit)
 
         self._desc_edit = QTextEdit(description)
         self._desc_edit.setPlaceholderText("Optional description…")
         self._desc_edit.setFixedHeight(88)
         self._desc_edit.setFocusPolicy(Qt.StrongFocus)
-        form.addRow("Desc:", self._desc_edit)
+        self._desc_edit.setStyleSheet(f"""
+            QTextEdit {{
+                border-radius: 7px;
+                padding: 6px 10px;
+                background: rgba(255, 255, 255, 10);
+                border: 1px solid rgba(255, 255, 255, 22);
+                color: {C_TEXT};
+            }}
+            QTextEdit:focus {{
+                border-color: {C_ACCENT};
+                background: rgba(157, 141, 245, 15);
+            }}
+        """)
+        lbl_d = QLabel("Desc:")
+        lbl_d.setStyleSheet(f"color: {C_TEXT_DIM}; background: transparent;")
+        form.addRow(lbl_d, self._desc_edit)
+
+        if self._groups:
+            self._group_combo = QComboBox()
+            self._group_combo.setStyleSheet(f"""
+                QComboBox {{
+                    background: rgba(255, 255, 255, 12);
+                    border: 1px solid rgba(255, 255, 255, 20);
+                    border-radius: 6px;
+                    padding: 5px 8px;
+                    color: {C_TEXT};
+                }}
+                QComboBox QAbstractItemView {{
+                    background: #181826;
+                    color: {C_TEXT};
+                    selection-background-color: {C_ACCENT};
+                    border: 1px solid rgba(255, 255, 255, 30);
+                }}
+            """)
+            sel_idx = 0
+            for i, (nid, name) in enumerate(self._groups):
+                self._group_combo.addItem(name, nid)
+                if nid == self._curr_note_id:
+                    sel_idx = i
+            self._group_combo.setCurrentIndex(sel_idx)
+            lbl_g = QLabel("Group:")
+            lbl_g.setStyleSheet(f"color: {C_TEXT_DIM}; background: transparent;")
+            form.addRow(lbl_g, self._group_combo)
+        else:
+            self._group_combo = None
+
         vlay.addLayout(form)
 
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        vlay.addWidget(btns)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(255, 255, 255, 10);
+                border: 1px solid rgba(255, 255, 255, 20);
+                border-radius: 7px;
+                padding: 6px 16px;
+                color: {C_TEXT_DIM};
+            }}
+            QPushButton:hover {{
+                background: rgba(255, 255, 255, 20);
+                color: white;
+            }}
+        """)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QPushButton("Save")
+        save_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {C_ACCENT};
+                border: none;
+                font-weight: 700;
+                color: white;
+                padding: 6px 18px;
+                border-radius: 7px;
+            }}
+            QPushButton:hover {{
+                background: rgba(157, 141, 245, 230);
+            }}
+        """)
+        save_btn.clicked.connect(self.accept)
+        btn_row.addWidget(save_btn)
+        vlay.addLayout(btn_row)
 
         outer.addWidget(card)
 
     def get_values(self):
+        new_note_id = self._group_combo.currentData() if self._group_combo else self._curr_note_id
         return (self._title_edit.text().strip(),
-                self._desc_edit.toPlainText().strip())
+                self._desc_edit.toPlainText().strip(),
+                new_note_id)
+
+
+class ManageGroupsDialog(QDialog):
+    """Dialog to toggle which task groups and notes appear as tabs in the To-Do widget, or delete them."""
+    def __init__(self, notes: list, active_task_note_ids: set, on_delete=None, parent=None):
+        super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMinimumWidth(400)
+        self._notes = notes
+        self._active_ids = active_task_note_ids
+        self._on_delete = on_delete
+        self._checkboxes = {}   # nid -> QCheckBox
+        self._row_widgets = {}  # nid -> QWidget
+        self._build_ui()
+
+    def _build_ui(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+
+        card = QFrame()
+        card.setObjectName("DialogCard")
+        card.setStyleSheet(f"""
+            QFrame#DialogCard {{
+                background-color: #141424;
+                border: 1px solid rgba(255, 255, 255, 25);
+                border-radius: 14px;
+            }}
+        """)
+        vlay = QVBoxLayout(card)
+        vlay.setContentsMargins(20, 18, 20, 18)
+        vlay.setSpacing(12)
+
+        hdr = QLabel("⚙️  Manage Visible Groups")
+        hdr.setStyleSheet(f"font-size:15px; font-weight:700; color:{C_TEXT}; background: transparent;")
+        vlay.addWidget(hdr)
+
+        sub = QLabel("Select which task groups or notes appear as tabs in To-Do, or delete unused groups:")
+        sub.setStyleSheet(f"font-size:11px; color:{C_TEXT_DIM}; background: transparent;")
+        sub.setWordWrap(True)
+        vlay.addWidget(sub)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.viewport().setAutoFillBackground(True)
+        scroll.viewport().setStyleSheet("background-color: #0e0e1a; border: none;")
+        scroll.setStyleSheet(f"""
+            QScrollArea {{
+                border: 1px solid rgba(255, 255, 255, 18);
+                border-radius: 9px;
+                background-color: #0e0e1a;
+            }}
+            QScrollBar:vertical {{
+                width: 6px;
+                background: transparent;
+                margin: 2px 0 2px 0;
+            }}
+            QScrollBar::handle:vertical {{
+                background: rgba(255, 255, 255, 30);
+                border-radius: 3px;
+                min-height: 20px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: {C_ACCENT};
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+        """)
+        scroll.setMaximumHeight(260)
+
+        content = QWidget()
+        content.setStyleSheet("background-color: #0e0e1a;")
+        clay = QVBoxLayout(content)
+        clay.setContentsMargins(12, 10, 12, 10)
+        clay.setSpacing(8)
+
+        self._empty_lbl = QLabel("No groups or notes created yet.")
+        self._empty_lbl.setStyleSheet(f"color: {C_TEXT_DIM}; font-size: 11px; background: transparent;")
+        self._empty_lbl.setVisible(False)
+        clay.addWidget(self._empty_lbl)
+
+        valid_notes = [n for n in self._notes if n.get("id") and not n.get("deleted", False)]
+        if not valid_notes:
+            self._empty_lbl.setVisible(True)
+        else:
+            for n in valid_notes:
+                nid = n.get("id")
+                title = n.get("title", "Untitled").strip() or "Untitled"
+                color = n.get("color", C_ACCENT)
+                
+                is_task_group = n.get("is_task_group", False)
+                has_tasks = nid in self._active_ids
+                hidden = n.get("hide_in_todo", False)
+                is_checked = (not hidden) and (is_task_group or has_tasks)
+
+                row_widget = QWidget()
+                row_widget.setStyleSheet("background: transparent;")
+                row = QHBoxLayout(row_widget)
+                row.setContentsMargins(2, 2, 2, 2)
+                row.setSpacing(8)
+
+                dot = QLabel("●")
+                dot.setStyleSheet(f"color: {color}; font-size: 13px; background: transparent;")
+                row.addWidget(dot)
+
+                chk = QCheckBox(title)
+                chk.setChecked(is_checked)
+                chk.setStyleSheet(f"""
+                    QCheckBox {{
+                        color: {C_TEXT};
+                        font-size: 12px;
+                        font-weight: 500;
+                        background: transparent;
+                    }}
+                    QCheckBox::indicator {{
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 4px;
+                        border: 1px solid rgba(255, 255, 255, 35);
+                        background: rgba(255, 255, 255, 10);
+                    }}
+                    QCheckBox::indicator:hover {{
+                        border-color: {C_ACCENT};
+                    }}
+                    QCheckBox::indicator:checked {{
+                        background: {C_ACCENT};
+                        border-color: {C_ACCENT};
+                    }}
+                """)
+                row.addWidget(chk, 1)
+
+                if has_tasks:
+                    badge = QLabel("has tasks")
+                    badge.setStyleSheet("font-size: 10px; color: #a78bfa; background: rgba(167,139,250,25); padding: 2px 6px; border-radius: 4px;")
+                    row.addWidget(badge)
+                elif is_task_group:
+                    badge = QLabel("group")
+                    badge.setStyleSheet("font-size: 10px; color: #5dd6b5; background: rgba(93,214,181,25); padding: 2px 6px; border-radius: 4px;")
+                    row.addWidget(badge)
+
+                del_btn = QPushButton("🗑")
+                del_btn.setFixedSize(26, 26)
+                del_btn.setToolTip(f"Delete group '{title}'")
+                del_btn.setCursor(Qt.PointingHandCursor)
+                del_btn.setStyleSheet("""
+                    QPushButton {
+                        background: rgba(255, 255, 255, 8);
+                        border: 1px solid rgba(255, 255, 255, 15);
+                        border-radius: 6px;
+                        font-size: 12px;
+                        color: rgba(255, 255, 255, 70);
+                    }
+                    QPushButton:hover {
+                        background: rgba(239, 68, 68, 45);
+                        border-color: rgba(239, 68, 68, 90);
+                        color: #ef4444;
+                    }
+                """)
+                del_btn.clicked.connect(lambda _, _id=nid, _name=title: self._delete_row(_id, _name))
+                row.addWidget(del_btn)
+
+                clay.addWidget(row_widget)
+                self._checkboxes[nid] = chk
+                self._row_widgets[nid] = row_widget
+
+        clay.addStretch()
+        scroll.setWidget(content)
+        vlay.addWidget(scroll)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(255, 255, 255, 10);
+                border: 1px solid rgba(255, 255, 255, 20);
+                border-radius: 7px;
+                padding: 6px 16px;
+                color: {C_TEXT_DIM};
+            }}
+            QPushButton:hover {{
+                background: rgba(255, 255, 255, 20);
+                color: white;
+            }}
+        """)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QPushButton("Save")
+        save_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {C_ACCENT};
+                border: none;
+                font-weight: 700;
+                color: white;
+                padding: 6px 18px;
+                border-radius: 7px;
+            }}
+            QPushButton:hover {{
+                background: rgba(157, 141, 245, 230);
+            }}
+        """)
+        save_btn.clicked.connect(self.accept)
+        btn_row.addWidget(save_btn)
+        vlay.addLayout(btn_row)
+
+        outer.addWidget(card)
+
+    def _delete_row(self, nid: str, title: str):
+        if self._on_delete:
+            deleted = self._on_delete(nid, title, parent_widget=self)
+            if deleted:
+                for n in self._notes:
+                    if n.get("id") == nid:
+                        n["deleted"] = True
+                        break
+                self._checkboxes.pop(nid, None)
+                rw = self._row_widgets.pop(nid, None)
+                if rw:
+                    rw.hide()
+                    rw.deleteLater()
+                if not self._checkboxes:
+                    self._empty_lbl.setVisible(True)
+
+    def apply_changes(self):
+        for n in self._notes:
+            if n.get("deleted", False):
+                continue
+            nid = n.get("id")
+            if nid in self._checkboxes:
+                checked = self._checkboxes[nid].isChecked()
+                if checked:
+                    n["hide_in_todo"] = False
+                    n["is_task_group"] = True
+                else:
+                    n["hide_in_todo"] = True
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1499,6 +2096,7 @@ class TodoItemWidget(QWidget):
     toggled        = pyqtSignal(int, bool)
     edit_requested = pyqtSignal(int)
     del_requested  = pyqtSignal(int)
+    date_changed   = pyqtSignal(int, str)
 
     def __init__(self, index: int, task: dict, parent=None):
         super().__init__(parent)
@@ -1507,12 +2105,46 @@ class TodoItemWidget(QWidget):
         self._build()
 
     def _build(self) -> None:
-        h = QHBoxLayout(self)
-        h.setContentsMargins(6, 3, 6, 3)
-        h.setSpacing(6)
+        self.setStyleSheet("""
+            QWidget#TodoItemContainer {
+                background: rgba(255, 255, 255, 6);
+                border: 1px solid rgba(255, 255, 255, 10);
+                border-radius: 8px;
+            }
+            QWidget#TodoItemContainer:hover {
+                background: rgba(255, 255, 255, 12);
+                border: 1px solid rgba(157, 141, 245, 45);
+            }
+        """)
+        outer_layout = QHBoxLayout(self)
+        outer_layout.setContentsMargins(2, 2, 2, 2)
+        outer_layout.setSpacing(0)
+
+        container = QWidget()
+        container.setObjectName("TodoItemContainer")
+        h = QHBoxLayout(container)
+        h.setContentsMargins(8, 5, 8, 5)
+        h.setSpacing(8)
 
         self._chk = QCheckBox()
         self._chk.setChecked(self._task.get("done", False))
+        self._chk.setStyleSheet(f"""
+            QCheckBox::indicator {{
+                width: 17px;
+                height: 17px;
+                border-radius: 5px;
+                border: 1px solid rgba(255, 255, 255, 40);
+                background: rgba(255, 255, 255, 10);
+            }}
+            QCheckBox::indicator:hover {{
+                border-color: {C_ACCENT};
+                background: rgba(157, 141, 245, 25);
+            }}
+            QCheckBox::indicator:checked {{
+                background: {C_ACCENT};
+                border-color: {C_ACCENT};
+            }}
+        """)
         self._chk.stateChanged.connect(self._on_toggle)
         h.addWidget(self._chk)
 
@@ -1522,36 +2154,163 @@ class TodoItemWidget(QWidget):
         self._refresh_style()
         h.addWidget(self._lbl)
 
-        # Use short ASCII-safe text for buttons so they render on all fonts
-        edit_btn = QPushButton("Edit")
-        edit_btn.setFixedSize(38, 26)
+        due_date = self._task.get("due_date")
+        if due_date:
+            display_date = due_date
+            is_overdue = False
+            is_today = False
+            try:
+                task_d = datetime.strptime(due_date[:10], "%Y-%m-%d").date()
+                today_d = datetime.now().date()
+                if not self._task.get("done", False) and task_d < today_d:
+                    is_overdue = True
+                elif task_d == today_d:
+                    is_today = True
+                display_date = task_d.strftime("%b %d")
+            except Exception:
+                pass
+
+            date_str = f"🗓️ {display_date}"
+            self._date_btn = QPushButton(date_str)
+            self._date_btn.setFixedHeight(24)
+            self._date_btn.setMinimumWidth(80)
+            if is_overdue:
+                self._date_btn.setToolTip(f"Overdue: {due_date}")
+                self._date_btn.setStyleSheet("""
+                    QPushButton {
+                        font-size: 10px; font-weight: 700; padding: 0 6px;
+                        background: rgba(239, 68, 68, 40); border: 1px solid rgba(239, 68, 68, 120);
+                        color: #fca5a5; border-radius: 6px;
+                    }
+                    QPushButton:hover { background: rgba(239, 68, 68, 70); color: white; }
+                """)
+            elif is_today:
+                self._date_btn.setToolTip(f"Due Today: {due_date}")
+                self._date_btn.setStyleSheet(f"""
+                    QPushButton {{
+                        font-size: 10px; font-weight: 700; padding: 0 6px;
+                        background: rgba(157, 141, 245, 45); border: 1px solid rgba(157, 141, 245, 120);
+                        color: #e0d9fc; border-radius: 6px;
+                    }}
+                    QPushButton:hover {{ background: rgba(157, 141, 245, 80); color: white; }}
+                """)
+            else:
+                self._date_btn.setToolTip(f"Due: {due_date}")
+                self._date_btn.setStyleSheet("""
+                    QPushButton {
+                        font-size: 10px; font-weight: 600; padding: 0 6px;
+                        background: rgba(255, 255, 255, 12); border: 1px solid rgba(255, 255, 255, 25);
+                        color: #c4b5fd; border-radius: 6px;
+                    }
+                    QPushButton:hover { background: rgba(255, 255, 255, 25); color: white; }
+                """)
+        else:
+            self._date_btn = QPushButton("🗓️")
+            self._date_btn.setToolTip("Set due date")
+            self._date_btn.setFixedSize(24, 24)
+            self._date_btn.setStyleSheet(f"""
+                QPushButton {{
+                    font-size: 11px;
+                    background: transparent;
+                    border: none;
+                    color: {C_TEXT_DIM};
+                    border-radius: 6px;
+                }}
+                QPushButton:hover {{
+                    background: rgba(255,255,255,20);
+                }}
+            """)
+        self._date_btn.clicked.connect(self._pick_date)
+        h.addWidget(self._date_btn)
+
+        edit_btn = QPushButton("✏️")
+        edit_btn.setFixedSize(24, 24)
         edit_btn.setToolTip("Edit task")
-        edit_btn.setStyleSheet(
-            f"QPushButton{{ font-size:10px; padding:0 4px; }}"
-            f"QPushButton:hover{{ background:{C_BTN_HOVER}; }}"
-        )
+        edit_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                border: none;
+                font-size: 11px;
+                border-radius: 5px;
+                color: {C_TEXT_DIM};
+            }}
+            QPushButton:hover {{
+                background: rgba(255,255,255,20);
+            }}
+        """)
         edit_btn.clicked.connect(lambda: self.edit_requested.emit(self._index))
         h.addWidget(edit_btn)
 
-        del_btn = QPushButton("Del")
-        del_btn.setFixedSize(34, 26)
+        del_btn = QPushButton("🗑️")
+        del_btn.setFixedSize(24, 24)
         del_btn.setToolTip("Delete task")
-        del_btn.setStyleSheet(
-            f"QPushButton{{ font-size:10px; padding:0 4px; }}"
-            f"QPushButton:hover{{ background:{C_BTN_DANGER}; }}"
-        )
+        del_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                border: none;
+                font-size: 11px;
+                border-radius: 5px;
+                color: {C_TEXT_DIM};
+            }}
+            QPushButton:hover {{
+                background: rgba(239, 68, 68, 30);
+                color: #f87171;
+            }}
+        """)
         del_btn.clicked.connect(lambda: self.del_requested.emit(self._index))
         h.addWidget(del_btn)
+
+        outer_layout.addWidget(container)
 
     def _refresh_style(self) -> None:
         done   = self._task.get("done", False)
         color  = C_TEXT_DIM if done else C_TEXT
         strike = "line-through" if done else "none"
         self._lbl.setStyleSheet(
-            f"color:{color}; text-decoration:{strike}; font-size:12px;")
+            f"color:{color}; text-decoration:{strike}; font-size:12px; background: transparent;")
 
     def _on_toggle(self, state: int) -> None:
         self.toggled.emit(self._index, bool(state))
+
+    def _pick_date(self):
+        from PyQt5.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout
+        from PyQt5.QtWidgets import QCalendarWidget
+        dlg = QDialog(self)
+        dlg.setWindowFlags(Qt.FramelessWindowHint | Qt.Popup)
+        dlg.setStyleSheet("""
+            QDialog { background-color: rgba(18,18,30,255); border: 1px solid rgba(255,255,255,30); border-radius: 8px; }
+            QCalendarWidget QWidget { alternate-background-color: rgba(255,255,255,5); background-color: rgba(18,18,30,255); }
+            QCalendarWidget QAbstractItemView:enabled { color: white; background-color: rgba(18,18,30,255); selection-background-color: #9d8df5; selection-color: white; }
+            QCalendarWidget QWidget#qt_calendar_navigationbar { background-color: rgba(30,28,52,255); }
+            QCalendarWidget QToolButton { color: white; background-color: transparent; }
+            QCalendarWidget QToolButton:hover { background-color: rgba(255,255,255,20); }
+            QCalendarWidget QMenu { background-color: #1e1c34; color: white; }
+            QCalendarWidget QSpinBox { background-color: transparent; color: white; selection-background-color: #9d8df5; }
+        """)
+        lay = QVBoxLayout(dlg)
+        
+        cal = QCalendarWidget()
+        lay.addWidget(cal)
+        
+        btn_row = QHBoxLayout()
+        clear_btn = QPushButton("Clear Date")
+        clear_btn.setStyleSheet("padding: 6px; border-radius: 4px; background: rgba(200,50,50,150); color: white;")
+        clear_btn.clicked.connect(lambda: dlg.done(2))
+        btn_row.addWidget(clear_btn)
+        
+        ok_btn = QPushButton("Set Date")
+        ok_btn.setStyleSheet(f"padding: 6px; border-radius: 4px; background: rgba(157,141,245,200); color: white;")
+        ok_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(ok_btn)
+        
+        lay.addLayout(btn_row)
+        
+        res = dlg.exec_()
+        if res == QDialog.Accepted:
+            date_str = cal.selectedDate().toString("yyyy-MM-dd")
+            self.date_changed.emit(self._index, date_str)
+        elif res == 2:
+            self.date_changed.emit(self._index, "")
 
 
 class TodoWidget(FloatingWidget):
@@ -1564,46 +2323,520 @@ class TodoWidget(FloatingWidget):
         self._build_todo_ui()
 
     def _build_todo_ui(self) -> None:
-        self._content_layout.setSpacing(8)
+        from PyQt5.QtWidgets import QScrollArea, QButtonGroup
+        self._content_layout.setSpacing(0)
+        self._note_dict: dict = {}
+        self._current_note_id = None   # tracks which group is selected
+        self._group_order: list = []   # ordered list of note IDs (None = Global)
 
-        # ── input row ──
-        row = QHBoxLayout()
-        row.setSpacing(6)
+        # ── Input row ────────────────────────────────────────────────────────────
+        input_container = QWidget()
+        input_container.setObjectName("TodoInputRow")
+        input_container.setStyleSheet(
+            "QWidget#TodoInputRow { background: rgba(14,14,24,220); "
+            "border-bottom: 1px solid rgba(255,255,255,10); "
+            "padding: 0px; }"
+        )
+        input_row = QHBoxLayout(input_container)
+        input_row.setContentsMargins(10, 8, 10, 8)
+        input_row.setSpacing(8)
+
         self._input = QLineEdit()
-        self._input.setPlaceholderText("New task title…")
+        self._input.setPlaceholderText("New global task…")
         self._input.setFocusPolicy(Qt.StrongFocus)
         self._input.returnPressed.connect(self._add_task)
-        add_btn = QPushButton("＋ Add")
-        add_btn.setStyleSheet(f"QPushButton:hover{{background:{C_BTN_SUCCESS};}}")
-        add_btn.clicked.connect(self._add_task)
-        row.addWidget(self._input)
-        row.addWidget(add_btn)
-        self.add_layout_to_content(row)
+        self._input.setStyleSheet(
+            "QLineEdit { border-radius: 9px; padding: 7px 12px; "
+            f"background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,18); color: {C_TEXT}; font-size: 12px; }}"
+            f"QLineEdit:focus {{ border-color: {C_ACCENT}; background: rgba(157,141,245,15); }}"
+        )
 
-        # ── list ──
+        add_btn = QPushButton("＋")
+        add_btn.setFixedSize(34, 34)
+        add_btn.setToolTip("Add task to selected group")
+        add_btn.setStyleSheet(
+            f"QPushButton {{ background: {C_ACCENT}; border: none; border-radius: 9px; "
+            f"color: white; font-size: 16px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background: rgba(157,141,245,230); }}"
+            f"QPushButton:pressed {{ background: rgba(157,141,245,255); }}"
+        )
+        add_btn.clicked.connect(self._add_task)
+
+        input_row.addWidget(self._input)
+        input_row.addWidget(add_btn)
+        self.add_to_content(input_container)
+
+        # ── Group selector strip ─────────────────────────────────────────────────
+        selector_container = QWidget()
+        selector_container.setObjectName("GroupSelectorBar")
+        selector_container.setFixedHeight(44)
+        selector_container.setStyleSheet(
+            "QWidget#GroupSelectorBar { "
+            "background: rgba(10,10,18,220); "
+            "border-bottom: 1px solid rgba(255,255,255,10); }"
+        )
+        selector_outer = QHBoxLayout(selector_container)
+        selector_outer.setContentsMargins(6, 0, 8, 0)
+        selector_outer.setSpacing(6)
+
+        # Scrollable pills area
+        self._pills_scroll = QScrollArea()
+        self._pills_scroll.setFrameShape(QFrame.NoFrame)
+        self._pills_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._pills_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._pills_scroll.setWidgetResizable(True)
+        self._pills_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        self._pills_widget = QWidget()
+        self._pills_widget.setStyleSheet("background: transparent;")
+        self._pills_layout = QHBoxLayout(self._pills_widget)
+        self._pills_layout.setContentsMargins(4, 5, 4, 5)
+        self._pills_layout.setSpacing(6)
+        self._pills_layout.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._pills_scroll.setWidget(self._pills_widget)
+
+        # Smooth horizontal mouse wheel scroll on pills
+        def _on_pills_wheel(event):
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            h_bar = self._pills_scroll.horizontalScrollBar()
+            h_bar.setValue(h_bar.value() - delta)
+            event.accept()
+        self._pills_scroll.wheelEvent = _on_pills_wheel
+        self._pills_widget.wheelEvent = _on_pills_wheel
+
+        self._pill_group = QButtonGroup()
+        self._pill_group.setExclusive(True)
+
+        self._manage_groups_btn = QPushButton("⚙")
+        self._manage_groups_btn.setFixedSize(28, 28)
+        self._manage_groups_btn.setToolTip("Manage visible groups")
+        self._manage_groups_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,15); "
+            f"color: {C_TEXT_DIM}; font-size: 13px; border-radius: 6px; }}"
+            f"QPushButton:hover {{ background: rgba(157,141,245,35); border-color: {C_ACCENT}; color: white; }}"
+            f"QPushButton:pressed {{ background: rgba(157,141,245,70); }}"
+        )
+        self._manage_groups_btn.clicked.connect(self._on_manage_groups)
+
+        selector_outer.addWidget(self._pills_scroll, 1)
+        selector_outer.addWidget(self._manage_groups_btn)
+
+        self.add_to_content(selector_container)
+
+        # ── Task list ────────────────────────────────────────────────────────────
         self._list = QListWidget()
-        self._list.setSpacing(1)
+        self._list.setSpacing(2)
         self._list.setMinimumHeight(180)
         self._list.setMaximumHeight(380)
-        # Uniform row height ensures buttons are never clipped
         self._list.setUniformItemSizes(False)
+        self._list.setStyleSheet(
+            "QListWidget { background: transparent; border: none; "
+            "border-radius: 0; padding: 6px 4px; }"
+            "QListWidget::item { border-radius: 8px; padding: 1px; }"
+            "QListWidget::item:selected { background: transparent; }"
+            "QListWidget::item:hover { background: transparent; }"
+        )
         self.add_to_content(self._list)
+
+        self._refresh_tabs()
+
+    def _rebuild_pills(self) -> None:
+        """Clear and recreate the pill buttons for the current group list."""
+        from PyQt5.QtWidgets import QButtonGroup
+        # Remove old buttons
+        for btn in self._pill_group.buttons():
+            self._pill_group.removeButton(btn)
+            btn.setParent(None)
+            btn.deleteLater()
+        # Clear layout
+        while self._pills_layout.count():
+            item = self._pills_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        todos = self._data_ref.get("todos", [])
+
+        def _pill_ss(selected: bool, color: str) -> str:
+            if selected:
+                return (
+                    f"QPushButton {{ background: {color}; border: none; "
+                    "border-radius: 12px; padding: 3px 12px; "
+                    "color: white; font-size: 11px; font-weight: 700; }}"
+                    f"QPushButton:pressed {{ background: {color}; }}"
+                )
+            return (
+                f"QPushButton {{ background: rgba(255,255,255,8); "
+                f"border: 1px solid rgba(255,255,255,18); "
+                "border-radius: 12px; padding: 3px 12px; "
+                f"color: {C_TEXT_DIM}; font-size: 11px; font-weight: 500; }}"
+                f"QPushButton:hover {{ background: rgba(157,141,245,35); "
+                f"color: {C_TEXT}; border-color: {C_ACCENT}; }}"
+                f"QPushButton:pressed {{ background: rgba(157,141,245,70); }}"
+            )
+
+        # Global pill with count
+        global_count = sum(1 for t in todos if t.get("note_id") is None and not t.get("deleted", False) and not t.get("done", False))
+        global_label = f"Global ({global_count})" if global_count > 0 else "Global"
+        global_pill = QPushButton(global_label)
+        global_pill.setCheckable(True)
+        global_pill.setFixedHeight(25)
+        is_global_selected = (self._current_note_id is None)
+        global_pill.setStyleSheet(_pill_ss(is_global_selected, C_ACCENT))
+        global_pill.setProperty("note_id", None)
+        global_pill.clicked.connect(lambda: self._select_group(None))
+        global_pill.setContextMenuPolicy(Qt.CustomContextMenu)
+        global_pill.customContextMenuRequested.connect(
+            lambda pos, btn=global_pill: self._on_pill_context_menu(None, btn)
+        )
+        if is_global_selected:
+            global_pill.setChecked(True)
+        self._pill_group.addButton(global_pill)
+        self._pills_layout.addWidget(global_pill)
+
+        for nid in self._group_order:
+            n_data = self._note_dict.get(nid, {})
+            title = n_data.get("title") or "Untitled"
+            color = n_data.get("color") or C_ACCENT
+            is_sel = (nid == self._current_note_id)
+            g_count = sum(1 for t in todos if t.get("note_id") == nid and not t.get("deleted", False) and not t.get("done", False))
+            lbl_text = f"{title} ({g_count})" if g_count > 0 else title
+            pill = QPushButton(lbl_text)
+            pill.setCheckable(True)
+            pill.setFixedHeight(25)
+            pill.setStyleSheet(_pill_ss(is_sel, color))
+            if is_sel:
+                pill.setChecked(True)
+            pill.setProperty("note_id", nid)
+            pill.clicked.connect(lambda _checked=False, n=nid: self._select_group(n))
+            pill.setContextMenuPolicy(Qt.CustomContextMenu)
+            pill.customContextMenuRequested.connect(
+                lambda pos, n=nid, btn=pill: self._on_pill_context_menu(n, btn)
+            )
+            self._pill_group.addButton(pill)
+            self._pills_layout.addWidget(pill)
+
+        # ＋ Group pill right at the end of the scrollable list
+        new_group_pill = QPushButton("＋ Group")
+        new_group_pill.setFixedHeight(25)
+        new_group_pill.setToolTip("Create new task group")
+        new_group_pill.setStyleSheet(
+            f"QPushButton {{ background: rgba(157,141,245,15); "
+            f"border: 1px dashed rgba(157,141,245,70); "
+            "border-radius: 12px; padding: 2px 10px; "
+            f"color: {C_ACCENT}; font-size: 11px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: rgba(157,141,245,40); border-color: {C_ACCENT}; color: white; }}"
+            f"QPushButton:pressed {{ background: rgba(157,141,245,80); }}"
+        )
+        new_group_pill.clicked.connect(self._on_create_group)
+        self._pills_layout.addWidget(new_group_pill)
+
+        self._pills_layout.addStretch()
+
+    def _select_group(self, note_id) -> None:
+        """Switch to the given group (None = Global) and refresh task list."""
+        self._current_note_id = note_id
+        if note_id:
+            n_data = self._note_dict.get(note_id, {})
+            g_title = n_data.get("title", "Group")
+            self._input.setPlaceholderText(f"New task in '{g_title}'…")
+        else:
+            self._input.setPlaceholderText("New global task…")
+        self._rebuild_pills()
         self._refresh_list()
+
+    def _refresh_tabs(self, target_note_id="__keep__") -> None:
+        todos = self._data_ref.setdefault("todos", [])
+        notes = load_notes_file()
+
+        self._note_dict = {n.get("id"): n for n in notes if n.get("id") and not n.get("deleted", False)}
+
+        # Any active task pointing to a deleted or non-existent group gracefully falls back to Global
+        todos_changed = False
+        now_ts = time.time()
+        for t in todos:
+            nid = t.get("note_id")
+            if nid and nid not in self._note_dict:
+                t["note_id"] = None
+                t["updated_at"] = now_ts
+                todos_changed = True
+        if todos_changed:
+            save_data(self._data_ref)
+
+        # Collect note IDs that actually have active tasks
+        task_note_ids = {t.get("note_id") for t in todos if t.get("note_id") and not t.get("deleted", False)}
+
+        # Smart Filtering
+        all_group_ids = []
+        for n in notes:
+            nid = n.get("id")
+            if not nid or n.get("deleted", False) or n.get("hide_in_todo", False):
+                continue
+            if n.get("is_task_group", False) or nid in task_note_ids:
+                if nid not in all_group_ids:
+                    all_group_ids.append(nid)
+        for nid in task_note_ids:
+            if nid not in all_group_ids:
+                n_data = self._note_dict.get(nid, {})
+                if not n_data.get("hide_in_todo", False):
+                    all_group_ids.append(nid)
+
+        self._group_order = all_group_ids
+
+        # Decide which group to show
+        if target_note_id == "__keep__":
+            # keep current selection if still valid
+            valid_ids = {None} | set(all_group_ids)
+            if self._current_note_id not in valid_ids:
+                self._current_note_id = None
+        else:
+            self._current_note_id = target_note_id
+
+        self._rebuild_pills()
+        self._refresh_list()
+
+    # Kept for context-menu compat (pill right-click)
+    def _on_tab_changed(self, index: int):
+        pass  # no longer used — kept so subclass references don't break
+
+    def _on_create_group(self):
+        dlg = CreateGroupDialog(parent=self)
+        if dlg.exec_() == QDialog.Accepted:
+            name, color = dlg.get_values()
+            if not name:
+                return
+            group_id = str(_uuid_mod.uuid4())
+            new_group = {
+                "id": group_id,
+                "title": name,
+                "body": "",
+                "color": color,
+                "pinned": False,
+                "created": datetime.now().isoformat(),
+                "updated": datetime.now().isoformat(),
+                "deleted": False,
+                "is_task_group": True,
+                "hide_in_todo": False
+            }
+            notes = load_notes_file()
+            notes.append(new_group)
+            save_notes_file(notes)
+            self._refresh_tabs(target_note_id=group_id)
+            self.local_data_changed.emit()
+
+    def _menu_ss(self) -> str:
+        return f"""
+            QMenu {{
+                background-color: #1a1a2e;
+                border: 1px solid rgba(255,255,255,25);
+                border-radius: 8px;
+                padding: 4px;
+                color: {C_TEXT};
+            }}
+            QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
+            QMenu::item:selected {{ background-color: {C_ACCENT}; color: white; }}
+        """
+
+    def _on_pill_context_menu(self, nid, pill_btn):
+        """Right-click on a pill button."""
+        menu = QMenu(self)
+        menu.setStyleSheet(self._menu_ss())
+        if nid is not None:
+            n_data = self._note_dict.get(nid, {})
+            title = n_data.get("title", "Group")
+            rename_act = menu.addAction(f"✏️  Rename '{title}'")
+            color_act  = menu.addAction("🎨  Change Color")
+            hide_act   = menu.addAction("👁️‍🗨️  Hide from To-Do")
+            delete_act = menu.addAction("🗑️  Delete Group")
+            menu.addSeparator()
+            manage_act = menu.addAction("⚙️  Manage Visible Groups…")
+            action = menu.exec_(pill_btn.mapToGlobal(pill_btn.rect().bottomLeft()))
+            if action == rename_act:
+                self._rename_group(nid, title)
+            elif action == color_act:
+                self._change_group_color(nid, n_data.get("color", C_ACCENT))
+            elif action == hide_act:
+                self._hide_group_from_todo(nid)
+            elif action == delete_act:
+                self._delete_group(nid, title)
+            elif action == manage_act:
+                self._on_manage_groups()
+        else:
+            add_act    = menu.addAction("＋ New Group")
+            manage_act = menu.addAction("⚙️  Manage Visible Groups…")
+            action = menu.exec_(pill_btn.mapToGlobal(pill_btn.rect().bottomLeft()))
+            if action == add_act:
+                self._on_create_group()
+            elif action == manage_act:
+                self._on_manage_groups()
+
+    # Legacy alias so any surviving references don't crash
+    def _on_tab_context_menu(self, pos: QPoint):
+        pass
+
+    def _hide_group_from_todo(self, group_id: str):
+        notes = load_notes_file()
+        for n in notes:
+            if n.get("id") == group_id:
+                n["hide_in_todo"] = True
+                n["updated"] = datetime.now().isoformat()
+                break
+        save_notes_file(notes)
+        self._refresh_tabs(target_note_id=None)
+        self.local_data_changed.emit()
+
+    def _on_manage_groups(self):
+        todos = self._data_ref.setdefault("todos", [])
+        active_ids = {t.get("note_id") for t in todos if t.get("note_id") and not t.get("deleted", False)}
+        notes = load_notes_file()
+        dlg = ManageGroupsDialog(notes, active_ids, on_delete=self._delete_group, parent=self)
+        if dlg.exec_() == QDialog.Accepted:
+            dlg.apply_changes()
+            save_notes_file(notes)
+            self._refresh_tabs()
+            self.local_data_changed.emit()
+
+    def _rename_group(self, group_id: str, current_name: str):
+        n_data = self._note_dict.get(group_id, {})
+        dlg = CreateGroupDialog(
+            initial_name=current_name,
+            initial_color=n_data.get("color", C_ACCENT),
+            title_text="✏️  Rename Group",
+            parent=self
+        )
+        if dlg.exec_() == QDialog.Accepted:
+            new_name, new_color = dlg.get_values()
+            if not new_name:
+                return
+            notes = load_notes_file()
+            for n in notes:
+                if n.get("id") == group_id:
+                    n["title"] = new_name
+                    n["color"] = new_color
+                    n["updated"] = datetime.now().isoformat()
+                    break
+            save_notes_file(notes)
+            self._refresh_tabs(target_note_id=group_id)
+            self.local_data_changed.emit()
+
+    def _change_group_color(self, group_id: str, current_color: str):
+        col = QColorDialog.getColor(QColor(current_color), self, "Select Group Color")
+        if col.isValid():
+            notes = load_notes_file()
+            for n in notes:
+                if n.get("id") == group_id:
+                    n["color"] = col.name()
+                    n["updated"] = datetime.now().isoformat()
+                    break
+            save_notes_file(notes)
+            self._refresh_tabs(target_note_id=group_id)
+            self.local_data_changed.emit()
+
+    def _delete_group(self, group_id: str, group_name: str, parent_widget=None) -> bool:
+        from PyQt5.QtWidgets import QMessageBox
+        todos = self._data_ref.setdefault("todos", [])
+        has_tasks = any(t.get("note_id") == group_id and not t.get("deleted", False) for t in todos)
+
+        box = QMessageBox(parent_widget or self)
+        box.setWindowTitle("Delete Group")
+        box.setText(f"Delete group '{group_name}'?")
+        
+        if has_tasks:
+            box.setInformativeText("What would you like to do with the tasks inside this group?")
+            move_btn = box.addButton("Move to Global", QMessageBox.ActionRole)
+            del_btn  = box.addButton("Delete Tasks", QMessageBox.DestructiveRole)
+        else:
+            box.setInformativeText("This group will be permanently removed.")
+            move_btn = None
+            del_btn  = box.addButton("Delete", QMessageBox.DestructiveRole)
+
+        cancel_btn = box.addButton(QMessageBox.Cancel)
+        box.setStyleSheet(f"""
+            QMessageBox {{ background-color: #1a1a2e; color: {C_TEXT}; }}
+            QLabel {{ color: {C_TEXT}; }}
+            QPushButton {{
+                background: rgba(255,255,255,15);
+                border: 1px solid rgba(255,255,255,30);
+                border-radius: 6px;
+                padding: 6px 14px;
+                color: white;
+            }}
+            QPushButton:hover {{ background: {C_ACCENT}; }}
+        """)
+        box.exec_()
+        
+        clicked = box.clickedButton()
+        if clicked == cancel_btn or clicked is None:
+            return False
+            
+        now_ts = time.time()
+        if has_tasks and clicked == move_btn:
+            for t in todos:
+                if t.get("note_id") == group_id:
+                    t["note_id"] = None
+                    t["updated_at"] = now_ts
+        elif clicked == del_btn:
+            for t in todos:
+                if t.get("note_id") == group_id:
+                    t["deleted"] = True
+                    t["updated_at"] = now_ts
+                    
+        notes = load_notes_file()
+        for n in notes:
+            if n.get("id") == group_id:
+                n["deleted"] = True
+                n["updated"] = datetime.now().isoformat()
+                break
+        save_notes_file(notes)
+        save_data(self._data_ref)
+        self._refresh_tabs(target_note_id=None)
+        self.local_data_changed.emit()
+        return True
+
+    def _get_groups_list(self) -> list:
+        groups = [(None, "Global")]
+        notes = load_notes_file()
+        for n in notes:
+            if n.get("id") and not n.get("deleted", False):
+                if not n.get("hide_in_todo", False):
+                    groups.append((n.get("id"), n.get("title", "Untitled Group")))
+        return groups
 
     def _refresh_list(self) -> None:
         self._list.clear()
         todos = self._data_ref.setdefault("todos", [])
-        todos.sort(key=lambda t: t.get("done", False))
-        for i, task in enumerate(todos):
+        curr_note_id = self._current_note_id
+
+        filtered = [t for t in todos if t.get("note_id") == curr_note_id and not t.get("deleted", False)]
+        filtered.sort(key=lambda t: t.get("done", False))
+
+        if not filtered:
+            g_name = "Global"
+            if curr_note_id:
+                g_name = self._note_dict.get(curr_note_id, {}).get("title", "this group")
+            item = QListWidgetItem(self._list)
+            empty_lbl = QLabel(f"No tasks in {g_name} yet\nType above and press ＋ or Enter to add one")
+            empty_lbl.setAlignment(Qt.AlignCenter)
+            empty_lbl.setStyleSheet(f"color: {C_TEXT_DIM}; font-size: 11px; padding: 32px 12px; background: transparent;")
+            from PyQt5.QtCore import QSize
+            item.setSizeHint(QSize(200, 90))
+            self._list.addItem(item)
+            self._list.setItemWidget(item, empty_lbl)
+            return
+
+        for task in filtered:
+            task_uuid = task.get("uuid")
+            i = next((idx for idx, t in enumerate(todos) if t.get("uuid") == task_uuid), -1)
+            if i == -1:
+                i = todos.index(task)
             item = QListWidgetItem(self._list)
             row  = TodoItemWidget(i, task)
             row.toggled.connect(self._on_toggle)
             row.edit_requested.connect(self._on_edit)
             row.del_requested.connect(self._on_delete)
-            # Add a small fixed height buffer so buttons are never clipped
+            row.date_changed.connect(self._on_date_changed)
             hint = row.sizeHint()
             from PyQt5.QtCore import QSize
-            item.setSizeHint(QSize(hint.width(), max(hint.height(), 36)))
+            item.setSizeHint(QSize(hint.width(), max(hint.height(), 40)))
             self._list.addItem(item)
             self._list.setItemWidget(item, row)
 
@@ -1611,33 +2844,65 @@ class TodoWidget(FloatingWidget):
         title = self._input.text().strip()
         if not title:
             return
-        self._data_ref.setdefault("todos", []).append(
-            {"title": title, "description": "", "done": False}
-        )
+        curr_note_id = self._current_note_id
+        self._data_ref.setdefault("todos", []).append({
+            "title":       title,
+            "description": "",
+            "done":        False,
+            "uuid":        str(_uuid_mod.uuid4()),
+            "updated_at":  time.time(),
+            "note_id":     curr_note_id
+        })
         self._input.clear()
         save_data(self._data_ref)
-        self._refresh_list()
+        self.local_data_changed.emit()
+        self._refresh_tabs(target_note_id=curr_note_id)
 
     def _on_toggle(self, index: int, done: bool) -> None:
-        self._data_ref["todos"][index]["done"] = done
+        self._data_ref["todos"][index]["done"]       = done
+        self._data_ref["todos"][index]["updated_at"] = time.time()
         save_data(self._data_ref)
+        self.local_data_changed.emit()
         self._refresh_list()
 
     def _on_edit(self, index: int) -> None:
         task = self._data_ref["todos"][index]
-        dlg  = EditTaskDialog(task["title"], task["description"], self)
+        dlg  = EditTaskDialog(
+            task.get("title", ""),
+            task.get("description", ""),
+            groups=self._get_groups_list(),
+            curr_note_id=task.get("note_id"),
+            parent=self
+        )
         if dlg.exec_() == QDialog.Accepted:
-            title, desc = dlg.get_values()
+            title, desc, new_note_id = dlg.get_values()
             if title:
                 task["title"]       = title
                 task["description"] = desc
+                task["note_id"]     = new_note_id
+                task["updated_at"]  = time.time()
                 save_data(self._data_ref)
-                self._refresh_list()
+                self.local_data_changed.emit()
+                self._refresh_tabs(target_note_id=new_note_id)
 
     def _on_delete(self, index: int) -> None:
-        del self._data_ref["todos"][index]
+        curr_note_id = self._current_note_id
+        self._data_ref["todos"][index]["deleted"] = True
+        self._data_ref["todos"][index]["updated_at"] = time.time()
         save_data(self._data_ref)
-        self._refresh_list()
+        self.local_data_changed.emit()
+        self._refresh_tabs(target_note_id=curr_note_id)
+
+    def _on_date_changed(self, index: int, date_str: str) -> None:
+        if 0 <= index < len(self._data_ref.get("todos", [])):
+            if date_str:
+                self._data_ref["todos"][index]["due_date"] = date_str
+            else:
+                self._data_ref["todos"][index].pop("due_date", None)
+            self._data_ref["todos"][index]["updated_at"] = time.time()
+            save_data(self._data_ref)
+            self.local_data_changed.emit()
+            self._refresh_list()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1823,10 +3088,10 @@ class ClipboardWidget(FloatingWidget):
         self._archive_btn.clicked.connect(self._show_archive)
         self.add_to_content(self._archive_btn)
 
-        hint = QLabel("⤶ Double-click to restore")
-        hint.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:10px;")
-        hint.setAlignment(Qt.AlignCenter)
-        self.add_to_content(hint)
+        self._hint = QLabel("⤶ Double-click to restore")
+        self._hint.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:10px;")
+        self._hint.setAlignment(Qt.AlignCenter)
+        self.add_to_content(self._hint)
 
         # Poll timer — runs on the GUI thread, reads clipboard safely
         self._poll_timer = QTimer(self)
@@ -1866,8 +3131,9 @@ class ClipboardWidget(FloatingWidget):
 
         # Deduplicate: remove existing occurrence of same text
         self._history = [t for t in self._history if t.get("text") != text]
-        # Prepend new item and save
+        # Prepend new item and cap at 1000 items to avoid file bloating
         self._history.insert(0, {"text": text, "timestamp": time.time()})
+        self._history = self._history[:1000]
         self._save_history(self._history)
         self._refresh_list()
 
@@ -1890,6 +3156,10 @@ class ClipboardWidget(FloatingWidget):
         if not full:
             return
         self._restore_text(full)
+        if hasattr(self, '_hint'):
+            self._hint.setText("✓ Copied to clipboard!")
+            self._hint.setStyleSheet(f"color:{C_ACCENT2}; font-size:10px; font-weight:bold;")
+            QTimer.singleShot(1800, lambda: self._hint.setText("⤶ Double-click to restore") or self._hint.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:10px;"))
 
     def _restore_text(self, text: str) -> None:
         if not _HAS_WIN32:
@@ -1915,6 +3185,10 @@ class ClipboardWidget(FloatingWidget):
         self._last_hash = ""
         self._list.clear()
         self._save_history(self._history)
+
+    def reload_history(self) -> None:
+        self._history = self._load_history()
+        self._refresh_list()
 
     def _on_close(self) -> None:
         self._poll_timer.stop()
@@ -2064,21 +3338,31 @@ class PomodoroWidget(FloatingWidget):
 
     def _on_phase_end(self) -> None:
         """Switch phases; increment session counter if WORK just ended."""
-        # Set your sound file path here (use a full or relative path)
-        sound_file = "pomo.wav"   # <-- change this to your file
+        # Use the stable APPDATA alarm sound (same as TimerWidget)
+        _alarm_path = get_alarm_wav_path()
+        def _play_phase_sound():
+            try:
+                if _alarm_path.exists():
+                    winsound.PlaySound(
+                        str(_alarm_path),
+                        winsound.SND_FILENAME | winsound.SND_NODEFAULT | winsound.SND_ASYNC,
+                    )
+                else:
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            except Exception:
+                pass
+
         if self._state == "WORK":
             self._sessions += 1
             _save_pomodoro_sessions(self._sessions)
-            # Play the sound file asynchronously
-            winsound.PlaySound(sound_file, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            _play_phase_sound()
             self._state     = "BREAK"
             self._remaining = self._BREAK_SECS
         else:
-            # Play the same sound when going from BREAK to WORK
-            winsound.PlaySound(sound_file, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            _play_phase_sound()
             self._state     = "WORK"
             self._remaining = self._WORK_SECS
-            
+
         self._update_display()
         # Auto-start the next phase
         self._toggle()
@@ -3032,7 +4316,8 @@ class SmartNotesFloatingWidget(FloatingWidget):
         self._content_layout.setSpacing(0)
 
         if _HAS_SMARTNOTES:
-            self._notes_panel = _SmartNotesWidget(self._content_widget)
+            self._notes_panel = _SmartNotesWidget(self._data_ref, self._content_widget)
+            self._notes_panel.data_changed.connect(self.local_data_changed.emit)
             self._notes_panel.setSizePolicy(
                 QSizePolicy.Expanding, QSizePolicy.Expanding
             )
@@ -3054,6 +4339,10 @@ class SmartNotesFloatingWidget(FloatingWidget):
                 self._notes_panel.apply_theme(colors["header"], colors["body"])
             else:
                 self._notes_panel.apply_theme(None, None)
+
+    def reload_notes(self) -> None:
+        if _HAS_SMARTNOTES and hasattr(self, "_notes_panel"):
+            self._notes_panel.reload_notes()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3594,8 +4883,6 @@ class _GeneralSettingsDialog(QDialog):
 
 
 import calendar
-import requests
-import threading
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Calendar Widget
@@ -3629,6 +4916,7 @@ class CalendarWidget(FloatingWidget):
         try:
             with open(self._data_file, "w", encoding="utf-8") as f:
                 json.dump(self._events, f, indent=2)
+            self.local_data_changed.emit()
         except Exception as e:
             print(f"[Calendar] Save failed: {e}")
 
@@ -3700,6 +4988,21 @@ class CalendarWidget(FloatingWidget):
             if item.widget():
                 item.widget().deleteLater()
                 
+        # Gather scheduled dates from notes and tasks
+        self._scheduled_dates = set()
+        notes_file = get_data_dir() / "notes.json"
+        if notes_file.exists():
+            try:
+                with open(notes_file, "r", encoding="utf-8") as f:
+                    for n in json.load(f):
+                        if n.get("due_date"):
+                            self._scheduled_dates.add(n["due_date"])
+            except Exception:
+                pass
+        for t in self._data_ref.get("todos", []):
+            if t.get("due_date"):
+                self._scheduled_dates.add(t["due_date"])
+                
         month_name = calendar.month_name[self.display_month]
         self._month_btn.setText(f"{month_name} {self.display_year}")
 
@@ -3719,11 +5022,13 @@ class CalendarWidget(FloatingWidget):
                 btn.setFixedSize(40, 40)
                 
                 has_event = date_str in self._events and self._events[date_str].strip()
+                has_scheduled = date_str in self._scheduled_dates
+                has_any = has_event or has_scheduled
                 
-                # Styles
-                bg = f"rgba({C_ACCENT}, 200)" if is_today else "rgba(255,255,255,10)"
+                # Styles — C_ACCENT is a hex string, use it directly (not inside rgba())
+                bg = C_ACCENT if is_today else "rgba(255,255,255,10)"
                 fg = "white" if is_today else C_TEXT
-                border = f"1px solid {C_ACCENT}" if has_event else "1px solid transparent"
+                border = f"1px solid {C_ACCENT}" if has_any else "1px solid transparent"
                 font_weight = "bold" if is_today else "normal"
                 
                 btn.setStyleSheet(
@@ -3779,7 +5084,7 @@ class CalendarWidget(FloatingWidget):
         
         btn_row = QHBoxLayout()
         ok_btn = QPushButton("Go")
-        ok_btn.setStyleSheet(f"background:rgba({C_ACCENT}, 180); font-weight:bold; padding:6px; border-radius:6px; color:white;")
+        ok_btn.setStyleSheet(f"background:{C_ACCENT}; font-weight:bold; padding:6px; border-radius:6px; color:white;")
         ok_btn.clicked.connect(dlg.accept)
         
         cancel_btn = QPushButton("Cancel")
@@ -3805,44 +5110,98 @@ class CalendarWidget(FloatingWidget):
         dlg = QDialog(self)
         dlg.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         dlg.setAttribute(Qt.WA_TranslucentBackground, True)
-        dlg.setFixedSize(300, 300)
+        dlg.setFixedSize(320, 420)
         
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(0,0,0,0)
         
         card = QFrame()
-        card.setStyleSheet(f"QFrame{{background:{C_BG}; border:1px solid rgba(255,255,255,30); border-radius:10px;}}")
+        card.setStyleSheet(f"QFrame{{background:{C_BG}; border:1px solid {C_BORDER}; border-radius:14px;}}")
         c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(15, 15, 15, 15)
+        c_lay.setContentsMargins(18, 18, 18, 18)
+        c_lay.setSpacing(12)
         
-        title = QLabel(f"Events for {date_str}")
-        title.setStyleSheet(f"font-size:14px; font-weight:bold; color:{C_TEXT}; border:none;")
+        try:
+            nice_date = datetime.strptime(date_str, "%Y-%m-%d").strftime("%A, %B %d")
+        except Exception:
+            nice_date = date_str
+            
+        title = QLabel(nice_date)
+        title.setStyleSheet(f"font-size:18px; font-weight:800; color:{C_TEXT}; border:none; background:transparent;")
         c_lay.addWidget(title)
         
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; } QScrollBar:vertical { width: 4px; background: transparent; } QScrollBar::handle:vertical { background: rgba(255,255,255,40); border-radius: 2px; }")
+        
+        scroll_content = QWidget()
+        scroll_content.setStyleSheet("background: transparent;")
+        s_lay = QVBoxLayout(scroll_content)
+        s_lay.setContentsMargins(0,0,4,0)
+        s_lay.setSpacing(8)
+        
+        has_items = False
+        notes_file = get_data_dir() / "notes.json"
+        if notes_file.exists():
+            try:
+                with open(notes_file, "r", encoding="utf-8") as f:
+                    for n in json.load(f):
+                        if n.get("due_date") == date_str:
+                            has_items = True
+                            lbl = QLabel(f"📝  {n.get('title', 'Untitled Note')}")
+                            lbl.setStyleSheet(f"background: rgba(157,141,245,40); border: 1px solid {C_ACCENT}; border-radius: 8px; padding: 8px 12px; font-weight: 700; color: white;")
+                            s_lay.addWidget(lbl)
+            except Exception:
+                pass
+            
+        for t in self._data_ref.get("todos", []):
+            if t.get("due_date") == date_str:
+                has_items = True
+                lbl = QLabel(f"✅  {t.get('title', 'Untitled Task')}")
+                lbl.setStyleSheet(f"background: rgba(93,214,181,40); border: 1px solid {C_ACCENT2}; border-radius: 8px; padding: 8px 12px; font-weight: 700; color: white;")
+                s_lay.addWidget(lbl)
+                
+        if has_items:
+            sep = QFrame()
+            sep.setFixedHeight(1)
+            sep.setStyleSheet("background: rgba(255,255,255,15); margin: 8px 0;")
+            s_lay.addWidget(sep)
+            
         text_edit = QTextEdit()
         text_edit.setPlainText(existing)
-        text_edit.setStyleSheet(f"background:rgba(255,255,255,10); color:{C_TEXT}; border:1px solid rgba(255,255,255,20); border-radius:6px; padding:6px;")
-        c_lay.addWidget(text_edit)
+        text_edit.setPlaceholderText("Type a calendar event...")
+        text_edit.setMinimumHeight(140)
+        text_edit.setStyleSheet(
+            f"QTextEdit {{ background: rgba(0,0,0,40); color:{C_TEXT}; border: 1px solid rgba(255,255,255,15); border-radius: 10px; padding: 8px; font-size: 13px; }}"
+            f"QTextEdit:focus {{ border-color: {C_ACCENT}; background: rgba(0,0,0,60); }}"
+        )
+        s_lay.addWidget(text_edit)
+        s_lay.addStretch()
+        
+        scroll.setWidget(scroll_content)
+        c_lay.addWidget(scroll)
         
         btn_row = QHBoxLayout()
-        save_btn = QPushButton("Save")
-        save_btn.setStyleSheet(f"background:rgba({C_ACCENT}, 180); font-weight:bold; padding:6px; border-radius:6px;")
-        save_btn.clicked.connect(dlg.accept)
+        btn_row.setSpacing(8)
         
-        del_btn = QPushButton("Delete")
-        del_btn.setStyleSheet(f"background:rgba(235,75,75,180); font-weight:bold; padding:6px; border-radius:6px;")
+        del_btn = QPushButton("🗑 Delete")
+        del_btn.setStyleSheet(f"QPushButton {{ background:rgba(235,75,75,180); font-weight:700; padding:8px 14px; border-radius:8px; border:none; color:white; }} QPushButton:hover{{ background:rgba(235,75,75,220); }}")
         del_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(del_btn)
+        
+        btn_row.addStretch()
         
         cancel_btn = QPushButton("Cancel")
-        cancel_btn.setStyleSheet(f"background:rgba(255,255,255,20); padding:6px; border-radius:6px;")
+        cancel_btn.setStyleSheet(f"QPushButton {{ background:rgba(255,255,255,15); font-weight:600; padding:8px 14px; border-radius:8px; border:none; color:{C_TEXT}; }} QPushButton:hover{{ background:rgba(255,255,255,30); }}")
         cancel_btn.clicked.connect(lambda: dlg.done(2))
-        
-        btn_row.addWidget(del_btn)
-        btn_row.addStretch()
         btn_row.addWidget(cancel_btn)
-        btn_row.addWidget(save_btn)
-        c_lay.addLayout(btn_row)
         
+        save_btn = QPushButton("💾 Save")
+        save_btn.setStyleSheet(f"QPushButton {{ background:rgba(157,141,245,200); font-weight:700; padding:8px 16px; border-radius:8px; border:none; color:white; }} QPushButton:hover{{ background:rgba(157,141,245,255); }}")
+        save_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(save_btn)
+        
+        c_lay.addLayout(btn_row)
         lay.addWidget(card)
         
         res = dlg.exec_()
@@ -4167,6 +5526,81 @@ class PrayerToast(QWidget):
 # ─────────────────────────────────────────────────────────────────────────────
 #  Prayer Times Widget
 # ─────────────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+#  Hijri Events Dialog
+# ─────────────────────────────────────────────────────────────────────────────
+
+class HijriEventsDialog(QDialog):
+    def __init__(self, city: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Islamic Events & Eids")
+        self.setFixedSize(350, 450)
+        self.setStyleSheet(f"QDialog {{ background-color: {C_BG}; }} QLabel {{ color: white; }}")
+        
+        lay = QVBoxLayout(self)
+        
+        title = QLabel(f"Upcoming Events for {city}")
+        title.setStyleSheet(f"font-size: 16px; font-weight: bold; color: {C_ACCENT};")
+        lay.addWidget(title)
+        
+        self.list = QListWidget()
+        self.list.setStyleSheet(f"background: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,20); border-radius: 8px; font-size: 14px; outline: none; padding: 4px;")
+        lay.addWidget(self.list)
+        
+        self.status = QLabel("Fetching annual calendar...")
+        self.status.setStyleSheet(f"color: {C_TEXT_DIM};")
+        lay.addWidget(self.status)
+        
+        self._city = city
+        self._queue = queue.Queue()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._check_queue)
+        self._timer.start(100)
+        
+        threading.Thread(target=self._fetch, daemon=True).start()
+        
+    def _fetch(self):
+        import urllib.parse
+        now = datetime.now()
+        encoded_city = urllib.parse.quote(self._city)
+        url = f"http://api.aladhan.com/v1/calendarByAddress?address={encoded_city}&method=2&annual=true&year={now.year}"
+        try:
+            resp = _requests.get(url, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("code") == 200:
+                events = []
+                months = data["data"]
+                for m_idx in range(1, 13):
+                    m_str = str(m_idx)
+                    if m_str in months:
+                        for day_item in months[m_str]:
+                            hijri = day_item.get("date", {}).get("hijri", {})
+                            holidays = hijri.get("holidays", [])
+                            if holidays:
+                                g_date = day_item.get("date", {}).get("gregorian", {}).get("date", "")
+                                h_date = f"{hijri.get('day', '')} {hijri.get('month', {}).get('en', '')}"
+                                events.append((g_date, h_date, ", ".join(holidays)))
+                self._queue.put(("ok", events))
+            else:
+                self._queue.put(("err", "Failed to fetch events"))
+        except Exception as e:
+            self._queue.put(("err", str(e)))
+            
+    def _check_queue(self):
+        while not self._queue.empty():
+            kind, data = self._queue.get()
+            if kind == "ok":
+                self.status.hide()
+                if not data:
+                    self.list.addItem("No specific events found.")
+                for g_date, h_date, holiday in data:
+                    item = QListWidgetItem(f"☪ {holiday}\n📅 {g_date}  |  Hijri: {h_date}")
+                    item.setSizeHint(QSize(0, 50))
+                    self.list.addItem(item)
+            else:
+                self.status.setText(f"Error: {data}")
+
 class PrayerTimesWidget(FloatingWidget):
     WIDGET_TYPE = "prayer"
 
@@ -4223,9 +5657,17 @@ class PrayerTimesWidget(FloatingWidget):
         self._content_layout.setContentsMargins(12, 12, 12, 12)
         self._content_layout.setSpacing(10)
         
-        h_row = QHBoxLayout()
+        v_title = QVBoxLayout()
+        v_title.setSpacing(2)
         self._city_lbl = QLabel(self._settings.get("city", "City not set"))
         self._city_lbl.setStyleSheet(f"font-size:14px; font-weight:bold; color:{C_TEXT};")
+        self._hijri_lbl = QLabel("")
+        self._hijri_lbl.setStyleSheet(f"font-size:12px; color:{C_TEXT_DIM};")
+        v_title.addWidget(self._city_lbl)
+        v_title.addWidget(self._hijri_lbl)
+        
+        h_row = QHBoxLayout()
+        h_row.addLayout(v_title, 1)
         
         settings_btn = QPushButton("⚙")
         settings_btn.setFixedSize(28, 28)
@@ -4247,14 +5689,17 @@ class PrayerTimesWidget(FloatingWidget):
         )
         refresh_btn.clicked.connect(self._fetch_times)
         
-        h_row.addWidget(self._city_lbl, 1)
         h_row.addWidget(settings_btn)
         h_row.addWidget(refresh_btn)
         self._content_layout.addLayout(h_row)
         
         self._countdown_lbl = QLabel("Fetching times...")
         self._countdown_lbl.setAlignment(Qt.AlignCenter)
-        self._countdown_lbl.setStyleSheet(f"font-size:12px; font-style:italic; color:{C_ACCENT2};")
+        self._countdown_lbl.setStyleSheet(
+            f"font-family: 'Consolas', monospace; font-size:12px; font-weight:700; "
+            f"color:{C_ACCENT2}; background: rgba(93,214,181,18); "
+            f"border: 1px solid rgba(93,214,181,40); border-radius: 7px; padding: 5px 10px;"
+        )
         self._content_layout.addWidget(self._countdown_lbl)
         
         for prayer in self.prayer_names:
@@ -4291,6 +5736,35 @@ class PrayerTimesWidget(FloatingWidget):
         city = self._settings.get("city")
         if not city:
             return
+            
+        now = datetime.now()
+        y_str = str(now.year)
+        m_str = f"{now.month:02d}"
+        d_str = f"{now.day:02d}"
+        
+        cache_file = get_data_dir() / "prayer_cache.json"
+        
+        def use_cache():
+            try:
+                if cache_file.exists():
+                    with open(cache_file, "r", encoding="utf-8") as f:
+                        cache = json.load(f)
+                    if cache.get("city") == city and cache.get("month") == m_str:
+                        for day_item in cache.get("data", []):
+                            if day_item.get("date", {}).get("gregorian", {}).get("day") == d_str:
+                                t = day_item["timings"]
+                                res = {p: t.get(p) for p in self.prayer_names}
+                                hijri = day_item.get("date", {}).get("hijri", {})
+                                h_date = f"{hijri.get('day', '')} {hijri.get('month', {}).get('en', '')} {hijri.get('year', '')}"
+                                self._fetch_queue.put(("ok", (res, h_date)))
+                                return True
+            except Exception as e:
+                print(f"[Prayer] Cache read error: {e}")
+            return False
+            
+        if use_cache():
+            return
+            
         if not _HAS_REQUESTS:
             self._countdown_lbl.setText("\u274c 'requests' not installed")
             return
@@ -4299,15 +5773,38 @@ class PrayerTimesWidget(FloatingWidget):
         def run_fetch():
             import urllib.parse
             encoded_city = urllib.parse.quote(city)
-            url = f"http://api.aladhan.com/v1/timingsByAddress?address={encoded_city}"
+            # Fetch the whole month
+            url = f"http://api.aladhan.com/v1/calendarByAddress?address={encoded_city}"
             try:
                 resp = _requests.get(url, timeout=10)
                 resp.raise_for_status()
                 data = resp.json()
                 if data.get("code") == 200:
-                    t = data["data"]["timings"]
-                    res = {p: t.get(p) for p in self.prayer_names}
-                    self._fetch_queue.put(("ok", res))
+                    cache_payload = {
+                        "city": city,
+                        "month": m_str,
+                        "data": data["data"]
+                    }
+                    try:
+                        with open(cache_file, "w", encoding="utf-8") as f:
+                            json.dump(cache_payload, f, ensure_ascii=False)
+                    except Exception:
+                        pass
+                        
+                    res = None
+                    h_date = ""
+                    for day_item in data["data"]:
+                        if day_item.get("date", {}).get("gregorian", {}).get("day") == d_str:
+                            t = day_item["timings"]
+                            res = {p: t.get(p) for p in self.prayer_names}
+                            hijri = day_item.get("date", {}).get("hijri", {})
+                            h_date = f"{hijri.get('day', '')} {hijri.get('month', {}).get('en', '')} {hijri.get('year', '')}"
+                            break
+                            
+                    if res:
+                        self._fetch_queue.put(("ok", (res, h_date)))
+                    else:
+                        self._fetch_queue.put(("err", "\u274c No times for today"))
                 else:
                     msg = str(data.get("data", "Location not found"))[:40]
                     self._fetch_queue.put(("err", f"\u274c {msg}"))
@@ -4335,8 +5832,11 @@ class PrayerTimesWidget(FloatingWidget):
         self._update_countdown()
 
 
-    def _on_fetch_success(self, res: dict):
-        self.prayer_times = res
+    def _on_fetch_success(self, payload: tuple):
+        res, h_date = payload
+        if h_date:
+            self._hijri_lbl.setText(h_date)
+        self.prayer_times = {k: v.split(' ')[0] if v else v for k, v in res.items()}
         self.last_fetch_date = datetime.now().date()
         for p, t in self.prayer_times.items():
             if t:
@@ -4379,13 +5879,13 @@ class PrayerTimesWidget(FloatingWidget):
         for p in self.prayer_names:
             c = self._prayer_cards[p]
             if p == self.current_prayer:
-                c["card"].setStyleSheet(f"QFrame{{background:rgba({C_ACCENT}, 150); border-radius:8px;}}")
-                c["name"].setStyleSheet(f"font-size:14px; font-weight:bold; color:white; background:transparent; border:none;")
-                c["time"].setStyleSheet(f"font-size:14px; font-weight:bold; color:white; background:transparent; border:none;")
+                c["card"].setStyleSheet(f"QFrame{{background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {C_ACCENT}, stop:1 #7c6af7); border: 1px solid rgba(255,255,255,40); border-radius: 9px;}}")
+                c["name"].setStyleSheet(f"font-size:14px; font-weight:800; color:white; background:transparent; border:none;")
+                c["time"].setStyleSheet(f"font-size:14px; font-weight:800; color:white; background:transparent; border:none;")
             else:
-                c["card"].setStyleSheet("QFrame{background:rgba(255,255,255,8); border-radius:8px;}")
-                c["name"].setStyleSheet(f"font-size:14px; color:{C_TEXT}; background:transparent; border:none;")
-                c["time"].setStyleSheet(f"font-size:14px; font-weight:bold; color:{C_TEXT}; background:transparent; border:none;")
+                c["card"].setStyleSheet("QFrame{background:rgba(255,255,255,6); border: 1px solid rgba(255,255,255,10); border-radius:9px;}")
+                c["name"].setStyleSheet(f"font-size:13px; color:{C_TEXT}; background:transparent; border:none;")
+                c["time"].setStyleSheet(f"font-size:13px; font-weight:600; color:{C_TEXT_DIM}; background:transparent; border:none;")
 
     def _show_prayer_toast(self, prayer_name: str, prayer_time: str) -> None:
         """Creates and shows a PrayerToast for the given prayer."""
@@ -4431,6 +5931,243 @@ class PrayerTimesWidget(FloatingWidget):
 
 
 
+class FileShareWidget(FloatingWidget):
+    WIDGET_TYPE = "fileshare"
+
+    def __init__(self, widget_id: str, data_ref: dict, x: int = 200, y: int = 200):
+        super().__init__("📁  File Share", widget_id, data_ref, x, y)
+        self.setMinimumWidth(340)
+        self.setAcceptDrops(True)
+        self._build_fileshare_ui()
+
+    # ── UI ────────────────────────────────────────────────────────────────────
+
+    def _build_fileshare_ui(self):
+        self._content_layout.setSpacing(10)
+
+        # ── From PC section ──────────────────────────────────────────────────
+        hdr_pc = QHBoxLayout()
+        lbl_pc = QLabel("💻  Shared from PC")
+        lbl_pc.setStyleSheet(f"color:{C_TEXT}; font-size:12px; font-weight:bold;")
+        hdr_pc.addWidget(lbl_pc)
+        hdr_pc.addStretch()
+        btn_add = QPushButton("➕ Add File(s)...")
+        btn_add.setStyleSheet(
+            f"QPushButton{{background:rgba(124,106,247,150); border:1px solid {C_ACCENT};"
+            f"border-radius:6px; padding:5px 12px; font-size:11px; font-weight:bold; color:{C_TEXT};}}"
+            f"QPushButton:hover{{background:rgba(124,106,247,220);}}"
+        )
+        btn_add.clicked.connect(self._browse_files)
+        hdr_pc.addWidget(btn_add)
+        hdr_pc_w = QWidget()
+        hdr_pc_w.setLayout(hdr_pc)
+        self.add_to_content(hdr_pc_w)
+
+        self._list_pc = QListWidget()
+        self._list_pc.setMinimumHeight(110)
+        self._list_pc.setStyleSheet(
+            f"QListWidget{{background:rgba(255,255,255,5); border:1px dashed {C_BORDER};"
+            f"border-radius:8px; color:{C_TEXT}; font-size:12px;}}"
+            f"QListWidget::item{{padding:4px 8px;}}"
+            f"QListWidget::item:hover{{background:rgba(124,106,247,40);}}"
+        )
+        self._list_pc.itemDoubleClicked.connect(self._open_pc_item)
+        self.add_to_content(self._list_pc)
+
+        self._drop_hint = QLabel("📂  Drop files here  —  or use  ‘Add File(s)’")
+        self._drop_hint.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:10px; font-style:italic;")
+        self._drop_hint.setAlignment(Qt.AlignCenter)
+        self.add_to_content(self._drop_hint)
+
+        # ── From Phone section ───────────────────────────────────────────────
+        lbl_ph = QLabel("📱  Received from Phone")
+        lbl_ph.setStyleSheet(f"color:{C_TEXT}; font-size:12px; font-weight:bold; margin-top:4px;")
+        self.add_to_content(lbl_ph)
+
+        self._list_phone = QListWidget()
+        self._list_phone.setMinimumHeight(110)
+        self._list_phone.setStyleSheet(
+            f"QListWidget{{background:rgba(255,255,255,5); border:1px solid {C_BORDER};"
+            f"border-radius:8px; color:{C_TEXT}; font-size:12px;}}"
+            f"QListWidget::item{{padding:4px 8px;}}"
+            f"QListWidget::item:hover{{background:rgba(86,207,178,40);}}"
+        )
+        self._list_phone.itemDoubleClicked.connect(self._open_phone_item)
+        self.add_to_content(self._list_phone)
+
+        # ── Buttons ──────────────────────────────────────────────────────────
+        btn_row = QHBoxLayout()
+        btn_open = QPushButton("📂 Open Folder")
+        btn_open.setStyleSheet(
+            f"QPushButton{{background:rgba(255,255,255,8); border:1px solid {C_BORDER};"
+            f"border-radius:6px; padding:4px 10px; color:{C_TEXT}; font-size:11px;}}"
+            f"QPushButton:hover{{background:rgba(255,255,255,18);}}"
+        )
+        btn_open.clicked.connect(self._open_folder)
+        btn_row.addWidget(btn_open)
+        btn_row.addStretch()
+        btn_row_w = QWidget()
+        btn_row_w.setLayout(btn_row)
+        self.add_to_content(btn_row_w)
+
+        # ── Status bar ───────────────────────────────────────────────────────
+        self._status_lbl = QLabel("")
+        self._status_lbl.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:10px;")
+        self._status_lbl.setAlignment(Qt.AlignCenter)
+        self._status_lbl.setWordWrap(True)
+        self.add_to_content(self._status_lbl)
+
+        self._refresh_lists()
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._refresh_lists)
+        self._timer.start(2000)
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
+
+    def _get_shared_dirs(self):
+        base = Path.home() / "Documents" / "WidJett" / "Shared"
+        from_pc    = base / "From_PC"
+        from_phone = base / "From_Phone"
+        from_pc.mkdir(parents=True, exist_ok=True)
+        from_phone.mkdir(parents=True, exist_ok=True)
+        return from_pc, from_phone
+
+    def _fmt_size(self, n: int) -> str:
+        if n < 1024:
+            return f"{n} B"
+        if n < 1024 * 1024:
+            return f"{n/1024:.1f} KB"
+        return f"{n/1024/1024:.1f} MB"
+
+    def _refresh_lists(self):
+        from_pc, from_phone = self._get_shared_dirs()
+
+        self._list_pc.clear()
+        for f in sorted(from_pc.iterdir(), key=lambda x: x.name.lower()):
+            try:
+                if f.is_file() and not f.name.startswith(".") and f.name.lower() not in ("desktop.ini", "thumbs.db"):
+                    self._list_pc.addItem(f"{f.name}  ({self._fmt_size(f.stat().st_size)})")
+            except OSError:
+                continue
+
+        self._list_phone.clear()
+        for f in sorted(from_phone.iterdir(), key=lambda x: x.name.lower()):
+            try:
+                if f.is_file() and not f.name.startswith(".") and f.name.lower() not in ("desktop.ini", "thumbs.db"):
+                    self._list_phone.addItem(f"{f.name}  ({self._fmt_size(f.stat().st_size)})")
+            except OSError:
+                continue
+
+    def _set_status(self, msg: str, ok: bool = True):
+        color = C_ACCENT if ok else "#ff6b6b"
+        self._status_lbl.setStyleSheet(f"color:{color}; font-size:10px;")
+        self._status_lbl.setText(msg)
+        # Auto-clear after 4 seconds
+        QTimer.singleShot(4000, lambda: self._status_lbl.setText(""))
+
+    def _open_folder(self):
+        from_pc, _ = self._get_shared_dirs()
+        os.startfile(str(from_pc.parent))
+
+    def _open_pc_item(self, item):
+        from_pc, _ = self._get_shared_dirs()
+        name = item.text().rsplit("  (", 1)[0].strip()
+        f = from_pc / name
+        if f.exists():
+            try:
+                os.startfile(str(f))
+            except Exception as e:
+                print(f"[FileShare] Error opening file: {e}")
+
+    def _open_phone_item(self, item):
+        _, from_phone = self._get_shared_dirs()
+        name = item.text().rsplit("  (", 1)[0].strip()
+        f = from_phone / name
+        if f.exists():
+            try:
+                os.startfile(str(f))
+            except Exception as e:
+                print(f"[FileShare] Error opening file: {e}")
+
+    def _browse_files(self):
+        from PyQt5.QtWidgets import QFileDialog
+        from_pc, _ = self._get_shared_dirs()
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Select files to share with phone",
+            os.path.expanduser("~"), "All Files (*)"
+        )
+        if not files:
+            return
+        self._copy_files(files)
+
+    def _copy_files(self, paths: list):
+        import shutil
+        from_pc, _ = self._get_shared_dirs()
+        copied, failed = 0, 0
+        for p in paths:
+            try:
+                p_path = Path(p)
+                if not p_path.is_file():
+                    continue
+                dest = from_pc / p_path.name
+                try:
+                    if p_path.resolve() == dest.resolve():
+                        copied += 1
+                        continue
+                except Exception:
+                    pass
+                counter = 1
+                base_stem = p_path.stem
+                ext = p_path.suffix
+                while True:
+                    try:
+                        shutil.copy2(str(p_path), str(dest))
+                        break
+                    except (PermissionError, OSError):
+                        dest = from_pc / f"{base_stem} ({counter}){ext}"
+                        counter += 1
+                        if counter > 50:
+                            raise
+                copied += 1
+            except Exception as ex:
+                print(f"[FileShare] Copy failed for '{p}': {ex}")
+                failed += 1
+        self._refresh_lists()
+        if failed == 0 and copied > 0:
+            self._set_status(f"✅ {copied} file(s) added for sharing", ok=True)
+        elif failed > 0:
+            self._set_status(f"⚠️ {copied} copied, {failed} failed", ok=False)
+
+    # ── Drag & Drop ───────────────────────────────────────────────────────────
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+            self._list_pc.setStyleSheet(
+                f"QListWidget{{background:rgba(124,106,247,25); border:2px dashed {C_ACCENT};"
+                f"border-radius:8px; color:{C_TEXT}; font-size:12px;}}"
+                f"QListWidget::item{{padding:4px 8px;}}"
+            )
+
+    def dragLeaveEvent(self, e):
+        self._list_pc.setStyleSheet(
+            f"QListWidget{{background:rgba(255,255,255,5); border:1px dashed {C_BORDER};"
+            f"border-radius:8px; color:{C_TEXT}; font-size:12px;}}"
+            f"QListWidget::item{{padding:4px 8px;}}"
+            f"QListWidget::item:hover{{background:rgba(124,106,247,40);}}"
+        )
+
+    def dropEvent(self, e):
+        self.dragLeaveEvent(e)  # restore style
+        paths = [url.toLocalFile() for url in e.mimeData().urls()]
+        self._copy_files(paths)
+
+    def _on_close(self):
+        self._timer.stop()
+        super()._on_close()
+
+
 class SysMonitorFloatingWidget(FloatingWidget):
     WIDGET_TYPE = "sysmonitor"
     def __init__(self, widget_id: str, data_ref: dict, x: int = 200, y: int = 200):
@@ -4443,6 +6180,235 @@ class SysMonitorFloatingWidget(FloatingWidget):
         else:
             lbl = QLabel("SysMonitor requires psutil.")
             self.add_to_content(lbl)
+
+
+
+
+class AgendaCard(QFrame):
+    clicked = pyqtSignal(str)
+    def __init__(self, wtype: str, parent=None):
+        super().__init__(parent)
+        self.wtype = wtype
+        self.setCursor(Qt.PointingHandCursor)
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.wtype)
+        super().mousePressEvent(event)
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Agenda Dashboard Widget
+# ─────────────────────────────────────────────────────────────────────────────
+
+class AgendaWidget(FloatingWidget):
+    WIDGET_TYPE = "agenda"
+
+    def __init__(self, widget_id: str, data_ref: dict, x: int = 200, y: int = 200):
+        super().__init__("📌  Agenda Dashboard", widget_id, data_ref, x, y)
+        
+        # Timer to auto-refresh every minute
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._refresh_agenda)
+        self._timer.start(60000)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_agenda()
+
+    def _build_ui(self) -> None:
+        self.setFixedWidth(360)
+        self.setMinimumHeight(400)
+        super()._build_ui()
+        
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setStyleSheet("QScrollArea { border: none; background: transparent; } QScrollBar:vertical { width: 4px; background: transparent; } QScrollBar::handle:vertical { background: rgba(255,255,255,40); border-radius: 2px; }")
+        
+        self._scroll_content = QWidget()
+        self._scroll_content.setStyleSheet("background: transparent;")
+        self._s_lay = QVBoxLayout(self._scroll_content)
+        self._s_lay.setContentsMargins(4, 4, 8, 4)
+        self._s_lay.setSpacing(12)
+        
+        self._scroll.setWidget(self._scroll_content)
+        self._content_layout.addWidget(self._scroll)
+        
+        self._refresh_agenda()
+
+    def _refresh_agenda(self):
+        while self._s_lay.count():
+            item = self._s_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+            elif item.layout():
+                pass
+                
+
+        
+        now = datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        tomorrow_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+        
+        # Add dynamic stylish header
+        header = QFrame()
+        header.setStyleSheet(f"background: rgba(157,141,245, 60); border-radius: 8px; margin-bottom: 4px;")
+        h_lay = QVBoxLayout(header)
+        h_lay.setContentsMargins(14, 12, 14, 12)
+        h_lay.setSpacing(0)
+        
+        day_lbl = QLabel(now.strftime("%A"))
+        day_lbl.setStyleSheet("font-size: 18px; font-weight: 900; color: white; background: transparent; border: none;")
+        h_lay.addWidget(day_lbl)
+        
+        date_lbl = QLabel(now.strftime("%B %d, %Y"))
+        date_lbl.setStyleSheet(f"font-size: 12px; font-weight: bold; color: {C_ACCENT}; background: transparent; border: none; margin-top: 2px;")
+        h_lay.addWidget(date_lbl)
+        
+        self._s_lay.addWidget(header)
+        
+        overdue_items = []
+        today_items = []
+        tomorrow_items = []
+        upcoming_items = []
+        
+        # Gather Tasks
+        for t in self._data_ref.get("todos", []):
+            if t.get("done", False) or t.get("deleted", False):
+                continue
+            d = t.get("due_date")
+            if not d:
+                continue
+            
+            desc = t.get("description", "").replace("\n", " ").strip()
+            if len(desc) > 60:
+                desc = desc[:57] + "..."
+            
+            item_ui = {"type": "task", "title": t.get("title", "Task"), "date": d, "text": desc}
+            if d < today_str:
+                overdue_items.append(item_ui)
+            elif d == today_str:
+                today_items.append(item_ui)
+            elif d == tomorrow_str:
+                tomorrow_items.append(item_ui)
+            else:
+                try:
+                    ddate = datetime.strptime(d, "%Y-%m-%d")
+                    if (ddate - now).days < 7:
+                        upcoming_items.append(item_ui)
+                except Exception:
+                    pass
+                
+        # Gather Notes
+        notes_data = load_notes_file()
+        for n in notes_data:
+            if n.get("deleted", False):
+                continue
+            d = n.get("due_date")
+            if not d:
+                continue
+            body = n.get("body", "").replace("\n", " ").strip()
+            if len(body) > 60:
+                body = body[:57] + "..."
+            item_ui = {"type": "note", "title": n.get("title", "Note"), "date": d, "text": body}
+            if d < today_str:
+                overdue_items.append(item_ui)
+            elif d == today_str:
+                today_items.append(item_ui)
+            elif d == tomorrow_str:
+                tomorrow_items.append(item_ui)
+            else:
+                try:
+                    ddate = datetime.strptime(d, "%Y-%m-%d")
+                    if (ddate - now).days < 7:
+                        upcoming_items.append(item_ui)
+                except Exception:
+                    pass
+            
+        # Gather Calendar Events
+        cal_file = get_data_dir() / "calendar_events.json"
+        if cal_file.exists():
+            try:
+                with open(cal_file, "r", encoding="utf-8") as f:
+                    cal_data = json.load(f)
+                    for d, text in cal_data.items():
+                        if not text.strip(): continue
+                        item_ui = {"type": "event", "title": "Calendar Event", "date": d, "text": text}
+                        if d < today_str:
+                            pass # don't show overdue events
+                        elif d == today_str:
+                            today_items.append(item_ui)
+                        elif d == tomorrow_str:
+                            tomorrow_items.append(item_ui)
+                        else:
+                            try:
+                                ddate = datetime.strptime(d, "%Y-%m-%d")
+                                if (ddate - now).days < 7:
+                                    upcoming_items.append(item_ui)
+                            except: pass
+            except: pass
+            
+        self._add_section("🚨 Overdue", overdue_items, "rgba(235,75,75,40)", C_BTN_DANGER)
+        self._add_section("🎯 Today", today_items, "rgba(157,141,245,40)", C_ACCENT)
+        self._add_section("🌅 Tomorrow", tomorrow_items, "rgba(93,214,181,40)", C_ACCENT2)
+        self._add_section("📅 Next 7 Days", upcoming_items, "rgba(255,255,255,10)", "rgba(255,255,255,30)")
+        
+        self._s_lay.addStretch()
+        
+        # Show empty state if nothing
+        if not (overdue_items or today_items or tomorrow_items or upcoming_items):
+            lbl = QLabel("\n\n✨ No upcoming deadlines!")
+            lbl.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:14px; font-weight:bold; background: transparent; border: none;")
+            lbl.setAlignment(Qt.AlignCenter)
+            self._s_lay.insertWidget(1, lbl)
+
+    def _add_section(self, title: str, items: list, bg_col: str, border_col: str):
+        if not items: return
+        
+        hdr = QLabel(title)
+        hdr.setStyleSheet(f"font-size:14px; font-weight:800; color:{C_TEXT}; margin-top:8px; background: transparent; border: none;")
+        self._s_lay.addWidget(hdr)
+        
+        for it in items:
+            card = AgendaCard(it["type"])
+            card.clicked.connect(self.request_spawn_widget.emit)
+            card.setStyleSheet(f"QFrame {{ background: {bg_col}; border: 1px solid {border_col}; border-radius: 8px; }} QFrame:hover {{ background: rgba(255,255,255,20); }}")
+            h_lay = QHBoxLayout(card)
+            h_lay.setContentsMargins(12, 10, 12, 10)
+            
+            icon_lbl = QLabel()
+            if it["type"] == "task":
+                icon_lbl.setText("📋")
+                color_accent = C_ACCENT2
+            elif it["type"] == "note":
+                icon_lbl.setText("📝")
+                color_accent = C_ACCENT
+            else:
+                icon_lbl.setText("📅")
+                color_accent = "#3b82f6"
+                
+            icon_lbl.setStyleSheet(f"font-size: 18px; color: {color_accent}; background: transparent; border: none;")
+            icon_lbl.setAlignment(Qt.AlignTop)
+            h_lay.addWidget(icon_lbl)
+            
+            v_lay = QVBoxLayout()
+            v_lay.setSpacing(2)
+            
+            title_lbl = QLabel(it['title'])
+            title_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: white; background: transparent; border: none;")
+            v_lay.addWidget(title_lbl)
+            
+            if it.get("text"):
+                sub_lbl = QLabel(it['text'])
+                sub_lbl.setStyleSheet("font-size: 11px; color: #ccc; background: transparent; border: none;")
+                sub_lbl.setWordWrap(True)
+                v_lay.addWidget(sub_lbl)
+                
+            if "Next 7" in title or "Overdue" in title:
+                date_lbl = QLabel(it['date'])
+                date_lbl.setStyleSheet(f"font-size: 10px; color: {color_accent}; font-weight: bold; background: transparent; border: none; margin-top: 4px;")
+                v_lay.addWidget(date_lbl)
+                
+            h_lay.addLayout(v_lay, 1)
+            self._s_lay.addWidget(card)
 
 
 class Launcher(QWidget):
@@ -4468,6 +6434,8 @@ class Launcher(QWidget):
         self._sysmonitor_widget:SysMonitorFloatingWidget | None = None
         self._calendar_widget:  CalendarWidget           | None = None
         self._prayer_widget:    PrayerTimesWidget        | None = None
+        self._fileshare_widget: FileShareWidget          | None = None
+        self._agenda_widget:    AgendaWidget             | None = None
 
         self._build_ui()
         self._build_tray()
@@ -4520,12 +6488,16 @@ class Launcher(QWidget):
             "📋  Clipboard History", self._spawn_clipboard, "#a78bfa")
         self._btn_notes = self._make_launch_btn(
             "📒  Smart Notes",       self._spawn_notes,     "#9d8df5")
+        self._btn_agenda = self._make_launch_btn(
+            "📌  Agenda Dashboard",   self._spawn_agenda,     "#f472b6")
         self._btn_calendar = self._make_launch_btn(
             "📅  Calendar",           self._spawn_calendar,   "#3b82f6")
         self._btn_sysmonitor = self._make_launch_btn(
             "💻  System Monitor",     self._spawn_sysmonitor, "#fb923c")
         self._btn_prayer = self._make_launch_btn(
             "🕌  Prayer Times",       self._spawn_prayer,     "#10b981")
+        self._btn_fileshare = self._make_launch_btn(
+            "📁  File Share",         self._spawn_fileshare,  "#22c55e")
 
 
         # Keep hidden button attrs for close-map compatibility
@@ -4539,9 +6511,11 @@ class Launcher(QWidget):
         cv.addWidget(self._btn_todo)
         cv.addWidget(self._btn_clipboard)
         cv.addWidget(self._btn_notes)
+        cv.addWidget(self._btn_agenda)
         cv.addWidget(self._btn_calendar)
         cv.addWidget(self._btn_sysmonitor)
         cv.addWidget(self._btn_prayer)
+        cv.addWidget(self._btn_fileshare)
 
         # separator
         sep = QFrame()
@@ -4549,12 +6523,27 @@ class Launcher(QWidget):
         sep.setStyleSheet(f"background:{C_BORDER}; border:none; max-height:1px; margin:2px 0;")
         cv.addWidget(sep)
 
+        # Pair Phone button
+        self._btn_pair = QPushButton("📱  Pair Phone (Android App)")
+        self._btn_pair.setObjectName("LaunchBtn")
+        self._btn_pair.setStyleSheet(
+            "#LaunchBtn { text-align: left; padding-left: 14px; }"
+            "#LaunchBtn:hover { border-left: 4px solid #22d3ee; padding-left: 10px; }"
+        )
+        self._btn_pair.clicked.connect(self._open_pair_dialog)
+        cv.addWidget(self._btn_pair)
+
+        sep2 = QFrame()
+        sep2.setFrameShape(QFrame.HLine)
+        sep2.setStyleSheet(f"background:{C_BORDER}; border:none; max-height:1px; margin:2px 0;")
+        cv.addWidget(sep2)
+
         # Customize button
         self._btn_customize = QPushButton("⚙️  General Settings")
         self._btn_customize.setObjectName("LaunchBtn")
         self._btn_customize.setStyleSheet(
-            "#LaunchBtn { text-align: left; }"
-            "#LaunchBtn:hover { border-left: 3px solid #f472b6; }"
+            "#LaunchBtn { text-align: left; padding-left: 14px; }"
+            "#LaunchBtn:hover { border-left: 4px solid #f472b6; padding-left: 10px; }"
         )
         self._btn_customize.clicked.connect(self._open_customize)
         cv.addWidget(self._btn_customize)
@@ -4575,7 +6564,7 @@ class Launcher(QWidget):
         # left accent stripe on hover
         base = btn.styleSheet()
         btn.setStyleSheet(
-            base + f"\n#LaunchBtn:hover{{border-left:3px solid {color};}}"
+            base + f"\n#LaunchBtn{{text-align: left; padding-left: 14px;}}\n#LaunchBtn:hover{{border-left:4px solid {color}; padding-left: 10px;}}"
         )
         return btn
 
@@ -4641,7 +6630,169 @@ class Launcher(QWidget):
         event.ignore()
         self.hide()
 
-    # ── widget spawning ───────────────────────────────────────────────────────
+    # ── pair phone ────────────────────────────────────────────────────────────
+
+    def _open_pair_dialog(self) -> None:
+        srv = getattr(Launcher, "_sync_server", None)
+
+        dlg = QDialog(self)
+        dlg.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+        dlg.setAttribute(Qt.WA_TranslucentBackground, True)
+        dlg.setFixedSize(380, 560)
+
+        outer = QVBoxLayout(dlg)
+        outer.setContentsMargins(8, 8, 8, 8)
+
+        card = QFrame()
+        card.setObjectName("DialogCard")
+        card.setStyleSheet(f"""
+            QFrame#DialogCard {{
+                background-color: #141424;
+                border: 1px solid rgba(255, 255, 255, 25);
+                border-radius: 16px;
+            }}
+        """)
+        vlay = QVBoxLayout(card)
+        vlay.setContentsMargins(20, 18, 20, 18)
+        vlay.setSpacing(10)
+
+        # Draggable card
+        _drag_pos = [None]
+        def _mouse_press(e):
+            if e.button() == Qt.LeftButton:
+                _drag_pos[0] = e.globalPos() - dlg.frameGeometry().topLeft()
+        def _mouse_move(e):
+            if _drag_pos[0] is not None and e.buttons() == Qt.LeftButton:
+                dlg.move(e.globalPos() - _drag_pos[0])
+        def _mouse_release(e):
+            _drag_pos[0] = None
+
+        card.mousePressEvent = _mouse_press
+        card.mouseMoveEvent = _mouse_move
+        card.mouseReleaseEvent = _mouse_release
+
+        # Header with Title and close (X)
+        header_row = QHBoxLayout()
+        title_lbl = QLabel("📱  Pair Android App")
+        title_lbl.setStyleSheet(f"font-size:16px; font-weight:bold; color:{C_TEXT}; background:transparent;")
+        header_row.addWidget(title_lbl)
+        header_row.addStretch()
+
+        close_x = QPushButton("✕")
+        close_x.setFixedSize(26, 26)
+        close_x.setCursor(Qt.PointingHandCursor)
+        close_x.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                border: none;
+                color: {C_TEXT_DIM};
+                font-size: 13px;
+                border-radius: 13px;
+            }}
+            QPushButton:hover {{
+                background: rgba(255, 255, 255, 20);
+                color: {C_TEXT};
+            }}
+        """)
+        close_x.clicked.connect(dlg.accept)
+        header_row.addWidget(close_x)
+        vlay.addLayout(header_row)
+
+        if srv is None:
+            err = QLabel("❌ Sync server not available.\nMake sure sync_server.py is present.")
+            err.setStyleSheet(f"color:#ff6b6b; font-size:12px; background:transparent;")
+            err.setWordWrap(True)
+            vlay.addWidget(err)
+        else:
+            # Preserve existing token so already-paired phone stays connected!
+            if not srv.token:
+                srv.rotate_token()
+            qr_uri = srv.qr_payload()
+
+            # Instructions
+            inst = QLabel(
+                "1. Install the WidJett Android app\n"
+                "2. Open it and tap  'Pair Desktop'\n"
+                "3. Scan the QR code below\n"
+                "4. Make sure you're on the same Wi-Fi"
+            )
+            inst.setStyleSheet(f"font-size:12px; color:{C_TEXT_DIM}; background:transparent;")
+            vlay.addWidget(inst)
+
+            # QR code image
+            qr_frame = QLabel()
+            qr_frame.setAlignment(Qt.AlignCenter)
+            qr_frame.setFixedSize(210, 210)
+            qr_frame.setStyleSheet(
+                "background: white; border-radius: 12px; padding: 8px;"
+            )
+            vlay.addWidget(qr_frame, 0, Qt.AlignCenter)
+
+            # IP info label badge
+            ip_lbl = QLabel(f"Desktop IP:  {srv.local_ip}:{srv.port}")
+            ip_lbl.setStyleSheet(
+                f"font-size:11px; color:{C_TEXT_DIM}; font-family:monospace; "
+                f"background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,14); "
+                f"border-radius: 6px; padding: 4px 10px;"
+            )
+            ip_lbl.setAlignment(Qt.AlignCenter)
+            vlay.addWidget(ip_lbl)
+
+            def _update_qr(uri: str):
+                if _HAS_QRCODE:
+                    try:
+                        qr_img = _qrcode.make(uri)
+                        buf = _io.BytesIO()
+                        qr_img.save(buf, format="PNG")
+                        q_img = QImage.fromData(buf.getvalue())
+                        pix    = QPixmap.fromImage(q_img).scaled(
+                            194, 194, Qt.KeepAspectRatio, Qt.SmoothTransformation
+                        )
+                        qr_frame.setPixmap(pix)
+                    except Exception as e:
+                        qr_frame.setText(f"QR error:\n{e}")
+                        qr_frame.setStyleSheet(f"color:#ff6b6b; font-size:11px;")
+                else:
+                    qr_frame.setText(
+                        "Install qrcode to see a QR:\n"
+                        "pip install qrcode[pil]\n\n"
+                        "Or connect manually:\n"
+                        f"{uri}"
+                    )
+                    qr_frame.setStyleSheet(f"color:{C_TEXT}; font-size:10px; padding:8px;")
+                    qr_frame.setWordWrap(True)
+                ip_lbl.setText(f"Desktop IP:  {srv.local_ip}:{srv.port}")
+
+            _update_qr(qr_uri)
+
+            btn_reset = QPushButton("🔄 Reset Pairing (Generate New QR)")
+            btn_reset.setCursor(Qt.PointingHandCursor)
+            btn_reset.setStyleSheet(
+                f"QPushButton {{ background: rgba(255,255,255,8); border: 1px solid {C_BORDER}; "
+                f"border-radius: 7px; padding: 6px; font-size: 11px; color: {C_TEXT_DIM}; }}\n"
+                f"QPushButton:hover {{ background: rgba(235,75,75,180); color: white; border-color: #eb4b4b; }}"
+            )
+            def _on_reset():
+                srv.rotate_token()
+                _update_qr(srv.qr_payload())
+            btn_reset.clicked.connect(_on_reset)
+            vlay.addWidget(btn_reset)
+
+        # Close button
+        close_btn = QPushButton("Done")
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(157,141,245,180); border: 1px solid {C_ACCENT}; "
+            f"border-radius: 8px; padding: 8px; font-weight: bold; color: white; font-size: 13px; }}\n"
+            f"QPushButton:hover {{ background: rgba(157,141,245,240); }}"
+        )
+        close_btn.clicked.connect(dlg.accept)
+        vlay.addWidget(close_btn)
+
+        outer.addWidget(card)
+        dlg.exec_()
+
+
 
     def _next_widget_id(self) -> str:
         _id = f"w{self._next_id}"
@@ -4657,6 +6808,9 @@ class Launcher(QWidget):
                    x: int, y: int) -> None:
         """Connect signals and save to persistence."""
         w.closed.connect(self._on_widget_closed)
+        w.data_changed.connect(self._on_sync_completed)
+        w.local_data_changed.connect(self._on_local_data_changed)
+        w.request_spawn_widget.connect(self._handle_spawn)
         w.show()
         w.raise_()
         w.activateWindow()
@@ -4670,6 +6824,7 @@ class Launcher(QWidget):
     def _spawn_clock(self) -> None:
         if self._clock_widget is not None:
             # Bring existing one to front
+            self._clock_widget.unminimize()
             self._clock_widget.raise_()
             self._clock_widget.activateWindow()
             return
@@ -4687,6 +6842,7 @@ class Launcher(QWidget):
 
     def _spawn_todo(self) -> None:
         if self._todo_widget is not None:
+            self._todo_widget.unminimize()
             self._todo_widget.raise_()
             self._todo_widget.activateWindow()
             return
@@ -4704,6 +6860,7 @@ class Launcher(QWidget):
         """Generic singleton spawn helper used by all new widgets."""
         existing = getattr(self, attr)
         if existing is not None:
+            existing.unminimize()
             existing.raise_()
             existing.activateWindow()
             return
@@ -4716,6 +6873,16 @@ class Launcher(QWidget):
             btn.setToolTip(f"{label} is already open")
         self._register(w, type_key, x, y)
 
+
+    def _spawn_fileshare(self)      -> None:
+        self._spawn_singleton(
+            "_fileshare_widget", FileShareWidget,
+            "_btn_fileshare", "File Share", "fileshare")
+
+    def _spawn_agenda(self) -> None:
+        self._spawn_singleton(
+            "_agenda_widget", AgendaWidget,
+            "_btn_agenda", "Agenda Dashboard", "agenda")
 
     def _spawn_calendar(self)      -> None:
         self._spawn_singleton(
@@ -4811,6 +6978,8 @@ class Launcher(QWidget):
             (SysMonitorFloatingWidget,   "_sysmonitor_widget", "_btn_sysmonitor"),
             (CalendarWidget,             "_calendar_widget",   "_btn_calendar"),
             (PrayerTimesWidget,          "_prayer_widget",     "_btn_prayer"),
+            (FileShareWidget,            "_fileshare_widget",  "_btn_fileshare"),
+            (AgendaWidget,               "_agenda_widget",     "_btn_agenda"),
         ]
         for cls, attr, btn_attr in _close_map:
             if isinstance(w, cls):
@@ -4820,6 +6989,45 @@ class Launcher(QWidget):
                     btn.setEnabled(True)
                     btn.setToolTip("")
                 break
+
+    def _handle_spawn(self, wtype: str) -> None:
+        if wtype == "task": self._spawn_todo()
+        elif wtype == "note": self._spawn_notes()
+        elif wtype == "event": self._spawn_calendar()
+
+    def _on_local_data_changed(self) -> None:
+        save_data(self._data_ref)
+        for w in self._widgets:
+            if isinstance(w, TodoWidget) and w.isVisible():
+                w._refresh_tabs()
+                w._refresh_list()
+            elif isinstance(w, SmartNotesFloatingWidget):
+                w.reload_notes()
+            elif isinstance(w, CalendarWidget) and w.isVisible():
+                w._events = w._load_events()
+                w._update_calendar()
+            elif isinstance(w, ClipboardWidget) and w.isVisible():
+                w.reload_history()
+            elif isinstance(w, TimerWidget):
+                w.reload_alarms()
+            elif isinstance(w, AgendaWidget):
+                w._refresh_agenda()
+
+    def _on_sync_completed(self) -> None:
+        self._on_local_data_changed()
+
+    def _on_file_received(self, filename: str) -> None:
+        for w in self._widgets:
+            if isinstance(w, FileShareWidget) and w.isVisible():
+                w._refresh_lists()
+                w._set_status(f"📱 Received: {filename}", ok=True)
+        if hasattr(self, "_tray") and self._tray:
+            self._tray.showMessage(
+                "WidJett File Received",
+                f"Received '{filename}' from your phone.",
+                QSystemTrayIcon.Information,
+                4000
+            )
 
     # ── restore saved widgets ─────────────────────────────────────────────────
 
@@ -4837,6 +7045,8 @@ class Launcher(QWidget):
             "sysmonitor": SysMonitorFloatingWidget,
             "calendar":   CalendarWidget,
             "prayer":     PrayerTimesWidget,
+            "fileshare":  FileShareWidget,
+            "agenda":     AgendaWidget,
         }
         for entry in list(self._data_ref.get("widgets", [])):
             cls = TYPE_MAP.get(entry.get("type"))
@@ -4860,6 +7070,9 @@ class Launcher(QWidget):
             x, y = entry.get("x", 200), entry.get("y", 200)
             w = cls(wid, self._data_ref, x, y)
             w.closed.connect(self._on_widget_closed)
+            w.data_changed.connect(self._on_sync_completed)
+            w.local_data_changed.connect(self._on_local_data_changed)
+            w.request_spawn_widget.connect(self._handle_spawn)
             w.show()
             w.raise_()
             w.activateWindow()
@@ -4878,6 +7091,8 @@ class Launcher(QWidget):
                 (SysMonitorFloatingWidget,   "_sysmonitor_widget", "_btn_sysmonitor", "System Monitor"),
                 (CalendarWidget,             "_calendar_widget",   "_btn_calendar",   "Calendar"),
                 (PrayerTimesWidget,          "_prayer_widget",     "_btn_prayer",     "Prayer Times"),
+                (FileShareWidget,            "_fileshare_widget",  "_btn_fileshare",  "File Share"),
+                (AgendaWidget,               "_agenda_widget",     "_btn_agenda",     "Agenda Dashboard"),
             ]
             for rcls, attr, btn_attr, label in _restore_map:
                 if cls is rcls:
@@ -4916,7 +7131,7 @@ def _acquire_single_instance_mutex() -> object:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Windows sbitchat─────────────────────────────────────────────────────
+#  Windows startup registry helpers
 
 _STARTUP_KEY  = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _STARTUP_NAME = "Widjett"
@@ -4976,9 +7191,132 @@ def unregister_startup() -> None:
         print(f"[WARN] Could not remove startup entry: {e}")
 
 
+class SyncBridge(QObject):
+    sync_completed = pyqtSignal()
+    file_received = pyqtSignal(str)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  Entry point
 # ─────────────────────────────────────────────────────────────────────────────
+# ── Auto Updater ─────────────────────────────────────────────────────────────
+
+class UpdateChecker(QObject):
+    update_available = pyqtSignal(str, list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.remote_data = None
+
+    def start_check(self):
+        threading.Thread(target=self._check_bg, daemon=True).start()
+
+    def _check_bg(self):
+        try:
+            import urllib.request
+            url = "https://raw.githubusercontent.com/Xeuliom/WidJett/main/version.json"
+            req = urllib.request.Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': 'WidJettUpdater'})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.remote_data = json.loads(resp.read().decode('utf-8'))
+            
+            remote_version = self.remote_data.get("version", "0.0.0")
+            files = self.remote_data.get("files", [])
+            
+            app_data = os.environ.get('APPDATA')
+            base = Path(app_data) if app_data else Path.home()
+            updates_dir = base / "widjett" / "updates"
+            
+            local_v_path = updates_dir / "version.json"
+            if not local_v_path.exists():
+                local_v_path = get_asset_path("version.json")
+                
+            local_version = "0.0.0"
+            if local_v_path.exists():
+                with open(local_v_path, "r", encoding="utf-8") as f:
+                    local_data = json.load(f)
+                    local_version = local_data.get("version", "0.0.0")
+                    
+            def parse_v(v): return [int(x) for x in v.split('.')]
+            if parse_v(remote_version) > parse_v(local_version):
+                self.update_available.emit(remote_version, files)
+        except Exception as e:
+            # If the remote version.json is not yet published on GitHub, suppress the 404 warning
+            import urllib.error
+            if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+                pass
+            else:
+                pass  # silently ignore update check failures
+
+def _perform_update(remote_version, files, remote_data):
+    from PyQt5.QtWidgets import QProgressDialog, QMessageBox
+    import urllib.request
+    
+    progress = QProgressDialog("Downloading update...", "Cancel", 0, len(files) + 1)
+    progress.setWindowTitle("Updating")
+    progress.setStyleSheet(GLOBAL_QSS)
+    progress.setWindowModality(Qt.WindowModal)
+    progress.show()
+    
+    app_data = os.environ.get('APPDATA')
+    base = Path(app_data) if app_data else Path.home()
+    updates_dir = base / "widjett" / "updates"
+    updates_dir.mkdir(parents=True, exist_ok=True)
+    
+    try:
+        base_url = "https://raw.githubusercontent.com/Xeuliom/WidJett/main/"
+        for i, file_path in enumerate(files):
+            if progress.wasCanceled():
+                return
+            progress.setValue(i)
+            progress.setLabelText(f"Downloading {file_path}...")
+            QApplication.processEvents()
+            
+            url = base_url + file_path
+            req = urllib.request.Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': 'WidJettUpdater'})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                content = resp.read()
+                
+            dest = updates_dir / file_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(content)
+                
+        progress.setValue(len(files))
+        progress.setLabelText("Finalizing update...")
+        QApplication.processEvents()
+        
+        with open(updates_dir / "version.json", "w", encoding="utf-8") as f:
+            json.dump(remote_data, f, indent=2)
+            
+        progress.setValue(len(files) + 1)
+        
+        msg = QMessageBox()
+        msg.setWindowTitle("Update Complete")
+        msg.setText("Update downloaded successfully. The app will now restart.")
+        msg.setStyleSheet(GLOBAL_QSS)
+        msg.exec_()
+        
+        app = QApplication.instance()
+        app.setProperty("is_quitting", True)
+        
+        if getattr(sys, 'frozen', False):
+            import subprocess
+            subprocess.Popen([sys.executable])
+        else:
+            import subprocess
+            subprocess.Popen([sys.executable] + sys.argv)
+            
+        app.quit()
+        sys.exit(0)
+        
+    except Exception as e:
+        progress.cancel()
+        msg = QMessageBox()
+        msg.setIcon(QMessageBox.Critical)
+        msg.setWindowTitle("Update Failed")
+        msg.setText(f"Failed to download update:\n{e}")
+        msg.setStyleSheet(GLOBAL_QSS)
+        msg.exec_()
 
 def main() -> None:
     # ── Single-instance guard (EXE only) ─────────────────────────────────────
@@ -4999,6 +7337,25 @@ def main() -> None:
     app.setQuitOnLastWindowClosed(False)
     app.aboutToQuit.connect(lambda: app.setProperty("is_quitting", True))
     
+    # ── Auto Update Check ────────────────────────────────────────────────────
+    checker = UpdateChecker()
+    app._update_checker = checker
+    
+    def on_update_available(remote_version, files):
+        from PyQt5.QtWidgets import QMessageBox
+        msg = QMessageBox()
+        msg.setWindowTitle("Update Available")
+        msg.setText(f"Update v{remote_version} is available! Would you like to download and restart?")
+        msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        msg.setDefaultButton(QMessageBox.Yes)
+        msg.setStyleSheet(GLOBAL_QSS + "\nQMessageBox { background: rgba(18,18,30,252); }")
+        
+        if msg.exec_() == QMessageBox.Yes:
+            _perform_update(remote_version, files, checker.remote_data)
+            
+    checker.update_available.connect(on_update_available)
+    checker.start_check()
+    
     # Also hook into commitDataRequest for system shutdown (Windows restarts)
     def on_commit_data(session_manager):
         app.setProperty("is_quitting", True)
@@ -5015,8 +7372,24 @@ def main() -> None:
     saved_font = data.get("hub_font")
     if saved_font:
         _apply_global_font(saved_font)
-        
+
+    # ── Start LAN sync server ─────────────────────────────────────────────────
+    _sync_srv = None
+    sync_bridge = None
+    if _HAS_SYNC_SERVER:
+        try:
+            sync_bridge = SyncBridge()
+            _sync_srv = _SyncServer(data_ref=data, data_dir=get_data_dir(), bridge=sync_bridge)
+            _sync_srv.start()
+        except Exception as _srv_err:
+            print(f"[WARN] Sync server failed to start: {_srv_err}")
+    Launcher._sync_server = _sync_srv
+
     launcher = Launcher(data)
+    if sync_bridge:
+        sync_bridge.sync_completed.connect(launcher._on_sync_completed)
+        sync_bridge.file_received.connect(launcher._on_file_received)
+        
     FloatingWidget.show_hub = lambda: (launcher.show(), launcher.raise_(), launcher.activateWindow())
     launcher.show()
     launcher.raise_()

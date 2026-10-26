@@ -1,173 +1,223 @@
 <div align="center">
 
 # 🪟 WidJett
-### Floating Desktop Widgets for Windows
+### Floating Desktop Widgets & Mobile Companion Ecosystem
 
-**A lightweight, always-on-desktop widget engine built with PyQt5.**  
-Glassmorphic UI · Customizable themes · Windows-native integration
+**A lightweight, always-on-desktop widget engine built with PyQt5 paired with a modern Android companion app.**  
+Glassmorphic UI · Two-Way LAN Sync · Edge Snapping · Native System Integration
 
-![Python](https://img.shields.io/badge/Python-3.8%2B-blue?style=flat-square&logo=python)
-![PyQt5](https://img.shields.io/badge/PyQt5-5.15%2B-green?style=flat-square)
-![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4?style=flat-square&logo=windows)
-![License](https://img.shields.io/badge/License-MIT-purple?style=flat-square)
+[![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
+[![PyQt5](https://img.shields.io/badge/PyQt5-5.15%2B-41CD52?style=flat-square&logo=qt&logoColor=white)](https://riverbankcomputing.com/software/pyqt/)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.0%2B-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org)
+[![Jetpack Compose](https://img.shields.io/badge/Android-Jetpack%20Compose-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/jetpack/compose)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android-0078D4?style=flat-square&logo=windows&logoColor=white)](https://microsoft.com/windows)
+[![License](https://img.shields.io/badge/License-MIT-purple?style=flat-square)](LICENSE)
 
 </div>
 
 ---
 
-## ✨ Features
+## ✨ Desktop Widgets
 
 | Widget | Description |
 |---|---|
-| 🕐 **Clock** | Live digital clock with date display |
-| 📅 **Calendar** | Monthly calendar grid with persistent custom events |
-| ⏱️ **Timer & Alarm** | Countdown timer + multi-alarm system (repeating days, editing, toggles) |
-| ✅ **Todo** | Task list with priorities, autosaved to disk |
-| 📋 **Clipboard** | Tracks last 12 clipboard entries across apps |
-| 📒 **Smart Notes** | Full note-taking panel with search and tagging |
-| 🕌 **Prayer Times** | Live Aladhan API integration with next-prayer countdown |
+| 🕐 **Clock** | Digital clock with real-time seconds, date, and always-on-top mode. |
+| 📅 **Calendar** | Monthly calendar grid, interactive jump-to-date picker, and daily event editor. |
+| ⏱️ **Timer & Alarm** | Countdown timer + smartphone-grade multi-alarm system (repeating days, custom audio alerts). |
+| ✅ **Todo** | Persistent task list with priority tags, inline edits, and instant autosave. |
+| 📋 **Clipboard** | Multi-entry history monitor tracking your recent clipboard copies. |
+| 📒 **Smart Notes** | Dedicated note-taking panel with instant search, tags, and debounced auto-saving. |
+| 🕌 **Prayer Times** | Aladhan API integration with next-prayer countdown and custom city settings. |
+| 💻 **System Monitor** | Live CPU core heatmap, circular progress donuts for RAM & Disk, and top process monitor. |
+| 📑 **Daily Agenda** | Unified daily dashboard aggregating today's events, notes, pending todos, and prayer times. |
+| 📁 **File Share** | Direct local file transfer hub between Windows desktop and Android devices over Wi-Fi. |
 
-**Hub features:**
-- 🎨 Fully customizable widget theme (header + body RGBA)
-- 🖋️ Global custom font selection 
-- 📌 Pin (Always on Top) per widget
-- 🚀 Optional Windows startup integration toggle
-- 💾 All data persisted in `%APPDATA%\Roaming\widjett\`
+### 🎛️ Desktop Hub Capabilities
+- 🎨 **Glassmorphism & Custom Themes**: Custom header and body RGBA tinting for all widgets.
+- 🖋️ **Global Typography**: Choose any installed system font for unified rendering.
+- 🧲 **Magnetic Edge Snapping**: Draggable widgets snap smoothly to monitor edges (12 px threshold).
+- 📌 **Always On Top**: Individual pin controls per widget.
+- 🚀 **Windows Startup Integration**: One-click toggle for running on system boot.
+- 🔄 **In-App Auto-Update**: Checks GitHub releases for updates seamlessly in the background.
 
 ---
 
-## 🛠️ Installation
+## 📱 Android Companion App
 
-> **Requires Python 3.8+ and Windows 10/11**
+WidJett includes a companion Android app built with **Kotlin and Jetpack Compose** located in [`android/`](file:///c:/Users/viewsonic/Desktop/winapp/android).
 
-### 1. Clone the repo
+- ⚡ **Seamless QR Pairing**: Pair phone and PC instantly by scanning a QR code from the Desktop Hub.
+- 🔄 **Resilient Multi-Network LAN Sync**:
+  - Automatically discovers the desktop via UDP discovery broadcasts.
+  - Reconnects automatically even when switching between different Wi-Fi networks and subnets.
+  - End-to-end token authenticated HTTP REST sync over local network.
+- 📲 **Android Home Screen App Widgets**:
+  - **Todo Widget**: View pending tasks and check items off directly from your Android home screen.
+  - **Prayer Times Widget**: Live countdown to the next prayer.
+  - **Sync Widget**: At-a-glance status of desktop connectivity with manual sync trigger.
+- ⏰ **Background Alarm & Reminders**:
+  - Foreground `TimerService` and Android `AlarmManager` with device reboot persistence (`BootReceiver`).
+  - `DailyReminderWorker` for scheduled notifications.
+- 📂 **Instant File Sharing**: Send and receive files between PC and Android without cloud storage or cables.
 
+---
+
+## 🛠️ Getting Started
+
+### Prerequisites
+- **Windows**: Windows 10 or 11, Python 3.8+
+- **Android** (Optional): Android 8.0+ (API 26+) for the companion app
+
+---
+
+### 🖥️ Windows Desktop Setup
+
+#### 1. Clone the repository
 ```bash
-git clone https://github.com/youruser/widjett.git
-cd widjett
+git clone https://github.com/Xeuliom/WidJett.git
+cd WidJett
 ```
 
-### 2. Install dependencies
-
+#### 2. Install dependencies
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. Run
-
+#### 3. Run WidJett
 ```bash
 python main.py
 ```
 
----
-
-## 📦 Build Standalone EXE
-
+#### 4. Build Standalone Windows Executable
 ```bash
 python -m PyInstaller --clean widjett.spec
 ```
+The compiled single-file binary will be located at `dist/widjett.exe`.
 
-Output: `dist/widjett.exe` — single-file, no Python installation required.
+---
+
+### 📱 Android Companion Setup
+
+Ensure your Android device has **USB Debugging** enabled and is connected via USB or Wi-Fi adb.
+
+#### Automated 1-Click Install
+Run the provided batch or PowerShell script from the repository root:
+```cmd
+install_mobile.bat
+```
+*Or with PowerShell:*
+```powershell
+.\install_mobile.ps1
+```
+
+#### Developer Hot-Reload / Auto-Deploy
+Watch Kotlin and Android resource files for changes and automatically rebuild/deploy to your device:
+```bash
+python watch_and_deploy.py
+```
 
 ---
 
 ## 📁 Project Structure
 
 ```
-widjett/
-├── main.py               # Entry point & all core widgets
-├── widgets/
-│   └── smartnotes.py     # Smart Notes widget module
-├── alarm.wav             # Alarm sound (bundled into exe)
-├── logo.png              # App icon (bundled into exe)
-├── widjett.spec          # PyInstaller build spec
-├── requirements.txt      # pip dependencies
-└── data.json             # Runtime data (auto-generated)
+WidJett/
+├── main.py                   # Desktop application entry point & widget engine
+├── sync_server.py            # Desktop LAN sync server (HTTP + UDP beacon)
+├── widjett.spec              # PyInstaller build specification
+├── requirements.txt          # Python package dependencies
+├── version.json              # Version metadata for updater
+│
+├── widgets/                  # Modular desktop widgets
+│   ├── sysmonitor.py         # Advanced system monitor (CPU heatmap, RAM, Disk)
+│   └── smartnotes.py         # Smart Notes editor with debounce autosave
+│
+├── android/                  # Native Android Companion App (Jetpack Compose)
+│   ├── app/src/main/
+│   │   ├── java/com/widjett/app/
+│   │   │   ├── MainActivity.kt           # Mobile UI entry & Jetpack Compose navigation
+│   │   │   ├── MainViewModel.kt          # Shared state & live sync orchestration
+│   │   │   ├── data/                     # SyncRepository, local models & storage
+│   │   │   ├── alarm/                    # TimerService, AlarmReceiver, BootReceiver
+│   │   │   ├── notifications/            # DailyReminderWorker
+│   │   │   ├── ui/screens/               # Screens (Home, Todos, Notes, Calendar, Prayer, Hub)
+│   │   │   └── widget/                   # Android App Widgets (Todo, Prayer, Sync)
+│   │   ├── res/                          # Vector drawables, themes, and layouts
+│   │   └── AndroidManifest.xml
+│   ├── build.gradle.kts      # Android Gradle build scripts
+│   └── settings.gradle.kts
+│
+├── install_mobile.bat        # Automated ADB build & install script
+├── install_mobile.ps1        # PowerShell mobile installer
+├── watch_and_deploy.py       # Live file watcher & auto-deploy daemon
+└── logo.png                  # Application branding asset
 ```
 
 ---
 
 ## ⚙️ Data & Persistence
 
-All user data is stored in:
+All desktop user data and configurations are saved locally in:
 
 ```
 %APPDATA%\widjett\
-├── data.json              # Widget positions, todos, theme colors, global fonts
+├── data.json              # Widget positions, theme settings, font, todos, sync token
 ├── notes.json             # Smart Notes content
-├── calendar_events.json   # Calendar widget events
-└── prayer_settings.json   # Prayer Times location settings
+├── alarms.json            # Repeating alarm configurations
+├── clipboard_history.json # Monitored clipboard entries
+├── calendar_events.json   # Calendar daily events
+├── prayer_settings.json   # Location & calculation methods
+├── prayer_cache.json      # Cached prayer timings
+├── pomodoro.json          # Pomodoro stats & session counts
+└── tasks.txt              # System vacuum and logged tasks
 ```
-
-These files are created automatically on first run.
 
 ---
 
 ## 🔑 Dependencies
 
-| Package | Use |
-|---|---|
-| `PyQt5` | UI framework (widgets, layouts, painting) |
-| `requests` | Live API polling (Prayer Times) |
-| `pywin32` | Windows clipboard, process, registry APIs |
-| `pynput` | Global hotkey listener |
-| `watchdog` | File system watcher for Smart Notes live reload |
-| `psutil` | CPU / RAM / disk metrics for Radar widget |
+| Component | Library | Purpose |
+|---|---|---|
+| **GUI** | `PyQt5` | Main window management, rendering, layouts |
+| **Windows APIs** | `pywin32` | Clipboard monitoring, process management, registry startup |
+| **Hotkeys** | `pynput` | Global hotkey hooks |
+| **System Info** | `psutil` | CPU, RAM, Disk, and per-process usage statistics |
+| **File Watcher** | `watchdog` | Live reload for notes and file modifications |
+| **QR Pairing** | `qrcode[pil]` | Generates pairing QR codes directly in the Hub dialog |
+| **Android App** | Jetpack Compose | Modern declarative mobile UI and Material 3 design |
+| **Android Sync** | OkHttp & Coroutines | Resilient LAN communication and background jobs |
 
 ---
 
 ## 🔄 Changelog
 
-### v1.3.0 - System Monitor Dashboard *(2026-08-04)*
+### v1.4.0 — Android Companion App & Multi-Network Sync
+- **📱 Android Companion App**:
+  - Full native mobile companion written in Kotlin + Jetpack Compose.
+  - Seamless two-way synchronization for Todos, Notes, Alarms, Calendar Events, and Prayer Times.
+  - Android home screen app widgets (Todo Widget, Prayer Times Widget, Sync Status Widget).
+  - Background `TimerService` and resilient `AlarmManager` with `BootReceiver` support.
+- **🔄 Multi-Network Resilient LAN Sync**:
+  - UDP discovery beacon & automatic IP resolution: devices discover and sync even across dual Wi-Fi networks and multi-homed subnets without requiring manual re-pairing.
+  - Fast-ping latency debounce preventing connection status flickering.
+  - Built-in zero-cloud LAN File Share between PC and Android.
+- **📑 Daily Agenda Widget**:
+  - Added new floating `Agenda` widget providing a consolidated view of today's schedule, active tasks, reminders, and notes.
+- **🛡️ Repository Hardening**:
+  - Comprehensive `.gitignore` configuration protecting sensitive runtime configs, 700MB+ crash dumps, and build caches.
 
-#### 💻 System Monitor Widget
-- **New Widget**: Added a comprehensive System Monitor widget to track real-time system performance.
-- **Premium Dashboard UI**: Designed a compact, modern layout featuring circular progress rings (donut charts) for CPU, RAM, and Disk space.
-- **Core Heatmap**: Replaced bulky vertical bars with a dense, minimalist grid of blocks that light up based on individual core activity.
-- **Background Data Polling**: Offloaded all heavy `psutil` system sampling to a background `QThread` to ensure smooth, lag-free UI interactions.
-- **Accurate CPU Scaling**: Normalized process CPU usage by dividing by logical core count, providing true 0-100% metrics and ignoring the "System Idle Process" to match real resource usage.
+### v1.3.0 — System Monitor Dashboard
+- **💻 Modern System Monitor**: Compact circular progress donuts for CPU, RAM, and Disk space.
+- **🔥 Core Heatmap**: Grid-based per-core CPU utilization canvas.
+- **⚡ Background Polling**: Offloaded all metric collection to dedicated `QThread` to eliminate UI stutter.
 
----
-
-### v1.2.0 - UI Fixes & Prayer Times Launch *(2026-07-19)*
-
-#### 🕌 Prayer Times Widget — Now Live
-- **Widget enabled**: Removed the temporary UI disable comment; `Prayer Times` now appears in the Hub launcher alongside all other widgets.
-- **Thread-safe fetch**: Replaced the old `QTimer.singleShot` cross-thread calls with a proper `queue.Queue` drain pattern (`_fetch_queue`). Background fetch results are now safely consumed on the main thread via a new `_tick()` method.
-- **Daily auto-refresh**: Moved the "re-fetch if date changed" check into `_tick()` so it happens once per second without blocking the UI.
-- **Graceful `requests` handling**: If the `requests` package is not installed the countdown label now shows a clear ❌ message instead of crashing.
-- **URL encoding**: City names with spaces/special characters are now `urllib.parse.quote`-encoded before being sent to the Aladhan API.
-- **Dedicated `LocationDialog`**: Replaced the hacked `EditTaskDialog` reuse with a proper `LocationDialog` class — a clean glassmorphic input dialog with Cancel / Save buttons.
-- **Button polish**: Settings ⚙ and Refresh ⟳ buttons now have full styled hover states matching the app's purple/teal accent palette with tooltips.
-
-#### 📅 Calendar Widget Improvements
-- **Jump-to-date picker**: Clicking the month/year label now opens a popup dialog (`_select_month_year`) with a month combo-box and year spin-box so you can jump to any month/year instantly.
-- **Month label → clickable button**: Replaced the static `QLabel` with a `QPushButton` (pointing-hand cursor, transparent style) to make the jump-to-date feature discoverable.
-- **Navigation arrow glyphs**: Swapped `◀`/`▶` for plain `<`/`>` to avoid potential font-rendering issues on some Windows configurations.
-- **Day button sizing**: Font size raised to `14px` and transparent borders added on non-event days to prevent layout jitter on hover.
-
-#### 🪟 Widget Drag — Edge Snapping
-- **Screen-edge snap**: Dragging any floating widget now snaps to the edges of the primary monitor when within 12 px, making neat widget arrangement effortless.
-
-#### 📒 Smart Notes
-- **Wider default size**: Minimum width increased from `420px` → `560px` and default resize set to `560×580` for a more comfortable writing area.
-
-#### 🏗️ Build / Spec
-- **Aggressive exclusions in `widjett.spec`**: Added a comprehensive exclusion list for unused PyQt5 sub-modules (`QtNetwork`, `QtWebEngine`, `QtSql`, `QtOpenGL`, etc.) and heavy scientific packages (`numpy`, `pandas`, `scipy`, `PIL`, `IPython`). This significantly reduces EXE build time and output size.
-
----
-
-### v1.1.0 - Hub & Widgets Overhaul
-- **Hub UI Overhaul**: Replaced "Customize Colors" with a unified "General Settings" menu. Added the ability to select a global custom font and toggle Run on Windows Startup.
-- **New Widget**: Added the `Calendar` widget featuring an interactive grid, current-day highlighting, and a persistent daily events editor.
-- **Alarm Widget Rework**: Completely rebuilt from a single timer into a fully-fledged multi-alarm system (like a smartphone). Features include repeating days ("Mon", "Tue"), individual on/off toggles, and edit/delete capabilities with proper UI formatting.
-- **Smart Notes**: Fixed a bug where hitting "Enter" for newlines would get mangled upon saving/reopening.
-- **Clipboard**: Widened the "Clear" button for correct rendering and themed the horizontal scrollbar to match the rest of the app's glassmorphic design.
-- **Prayer Times (Beta)**: Merged the backend logic for a new Aladhan API widget (currently disabled in UI pending final polish).
-- **Build Spec**: Updated `widjett.spec` to correctly bundle `requests`, `urllib3`, and `email` for seamless `.exe` generation.
+### v1.2.0 — UI Fixes & Prayer Times Launch
+- **🕌 Prayer Times**: Aladhan API integration with next-prayer countdown, threaded updates, and dedicated `LocationDialog`.
+- **📅 Calendar**: Interactive month/year jump dialog and polished button interactions.
+- **🧲 Edge Snapping**: Window dragging magnetically snaps to display edges.
 
 ---
 
 ## 📜 License
 
-MIT — free to use, modify, and distribute.
+Distributed under the MIT License. See `LICENSE` for more information.

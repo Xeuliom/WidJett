@@ -1,38 +1,136 @@
-# ── Build output ─────────────────────────────────────────────────────────────
-/dist/
-/build/
+# =============================================================================
+# WidJett - .gitignore
+# =============================================================================
 
-# ── PyInstaller ───────────────────────────────────────────────────────────────
-*.spec.bak
-
-# ── Python cache ──────────────────────────────────────────────────────────────
+# ── Python & PyInstaller ──────────────────────────────────────────────────────
 __pycache__/
+**/*/__pycache__/
 *.py[cod]
 *.pyo
 *.pyd
+*.spec.bak
 
-# ── Runtime / user data (auto-generated, machine-specific) ───────────────────
-data.json
+# Python packaging & builds
+dist/
+/dist/
+build/
+/build/
+*.egg-info/
+*.egg
+.eggs/
 
-# ── Audio / large assets (binary, no need to version) ────────────────────────
-alarm.wav
-alarm.mp3
-
-# ── IDE & editor ─────────────────────────────────────────────────────────────
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-.DS_Store
-Thumbs.db
-
-# ── Virtual environments ──────────────────────────────────────────────────────
+# Virtual environments
 venv/
 .venv/
 env/
 .env/
+ENV/
+env.bak/
+venv.bak/
 
-# ── Misc ──────────────────────────────────────────────────────────────────────
+# ── Runtime & Local Data (User-specific, generated at runtime) ────────────────
+data.json
+notes.json
+alarms.json
+clipboard_history.json
+calendar_events.json
+prayer_settings.json
+prayer_cache.json
+pomodoro.json
+tasks.txt
+_distraction_bg.bmp
+*.bmp
+
+# Local secrets & environment files
+.env
+.env.local
+.env.*.local
+*.token
+*.pem
+*.key
+*.keystore
+*.jks
+
+# ── Audio & Large Media ───────────────────────────────────────────────────────
+alarm.wav
+alarm.mp3
+*.wav
+*.mp3
+
+# ── Logs & Debug Dumps ────────────────────────────────────────────────────────
+*.log
+build_error.log
+pip-log.txt
+pip-delete-this-directory.txt
+*.hprof
+**/*.hprof
+*.dump
+*.stackdump
+
+# ── Scratch & Local Migration Scripts ─────────────────────────────────────────
+patch_*.py
+fix_*.py
 auto_update_idea.md
 desktop
+scratch/
+
+# ── Android & Gradle ──────────────────────────────────────────────────────────
+.gradle/
+**/.gradle/
+.kotlin/
+**/.kotlin/
+local.properties
+**/local.properties
+*.apk
+**/*.apk
+*.ap_
+**/*.ap_
+*.aab
+**/*.aab
+*.dex
+**/*.dex
+*.class
+**/*.class
+captures/
+**/captures/
+.externalNativeBuild/
+**/.externalNativeBuild/
+.cxx/
+**/.cxx/
+
+# ── IDEs & Editors ────────────────────────────────────────────────────────────
+# JetBrains / Android Studio / PyCharm
+.idea/
+**/.idea/
+*.iml
+**/*.iml
+*.iws
+*.ipr
+out/
+
+# Visual Studio Code
+.vscode/
+**/.vscode/
+
+# Editor swap files and backups
+*.swp
+*.swo
+*~
+*.bak
+*.tmp
+
+# ── OS Generated Files ────────────────────────────────────────────────────────
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*

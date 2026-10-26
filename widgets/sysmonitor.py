@@ -110,10 +110,10 @@ class _RingGraph(QWidget):
 
         # Center Text
         pct_text = f"{self._value:.0f}%"
-        font = QFont("Segoe UI", 11, QFont.Bold)
+        font_size = 10 if self._value >= 100 else 11
+        font = QFont("Segoe UI", font_size, QFont.Bold)
         painter.setFont(font)
         painter.setPen(QColor(_TEXT))
-        fm = QFontMetrics(font)
         painter.drawText(rect, Qt.AlignCenter, pct_text)
 
         # Label Text
