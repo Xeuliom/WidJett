@@ -36,6 +36,42 @@ except ImportError:
 from pathlib import Path
 from urllib.parse import urlparse, unquote, unquote_plus, parse_qs, quote
 
+try:
+    from widgets.common import DATA_LOCK, atomic_write_json, load_json_safe
+except ImportError:
+    DATA_LOCK = threading.RLock()
+
+    def load_json_safe(path: Path, default=None):
+        with DATA_LOCK:
+            try:
+                if path.exists():
+                    with open(path, "r", encoding="utf-8") as f:
+                        return json.load(f)
+            except Exception:
+                pass
+        return default() if callable(default) else default
+
+    def atomic_write_json(path: Path, data, *, indent: int | None = 2) -> None:
+        import tempfile
+        with DATA_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=str(path.parent),
+                    prefix=f".{path.stem}_", suffix=".tmp", delete=False,
+                ) as tmp:
+                    tmp_path = tmp.name
+                    json.dump(data, tmp, indent=indent, ensure_ascii=False)
+                os.replace(tmp_path, str(path))
+                tmp_path = None
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
 # ─── Ports ────────────────────────────────────────────────────────────────────
 SYNC_PORT = 7788
 SYNC_DISCOVERY_PORT = 7789
@@ -121,10 +157,11 @@ def _get_data_last_modified(data_ref: dict, data_dir: Path) -> float:
     ts = 0.0
     
     # Check max updated_at of todos instead of data.json's mtime to ignore window moves
-    for t in data_ref.get("todos", []):
-        t_updated = t.get("updated_at", 0.0)
-        if t_updated > ts:
-            ts = t_updated
+    with DATA_LOCK:
+        for t in list(data_ref.get("todos", [])):
+            t_updated = t.get("updated_at", 0.0)
+            if t_updated > ts:
+                ts = t_updated
 
     for f in files:
         try:
@@ -164,6 +201,10 @@ class SyncServer(threading.Thread):
         self._discovery_sock  = None
         self._stopped         = False
         self.bridge           = bridge
+        self.is_listening     = False
+        self.bind_error       = ""
+        self.discovery_active = False
+        self.discovery_error  = ""
 
         # Ensure token persists across restarts (stored in data_ref["sync_token"])
         if not data_ref.get("sync_token"):
@@ -173,18 +214,16 @@ class SyncServer(threading.Thread):
     def _save_token(self) -> None:
         """Persist sync_token into data.json immediately so it survives restarts."""
         try:
-            data_file = self._data_dir / "data.json"
-            if data_file.exists():
-                with open(data_file, "r", encoding="utf-8") as f:
-                    disk_data = json.load(f)
-            else:
-                disk_data = {}
-            if "sync_token" in self._data_ref:
-                disk_data["sync_token"] = self._data_ref["sync_token"]
-            else:
-                disk_data.pop("sync_token", None)
-            with open(data_file, "w", encoding="utf-8") as f:
-                json.dump(disk_data, f, indent=2, ensure_ascii=False)
+            with DATA_LOCK:
+                data_file = self._data_dir / "data.json"
+                disk_data = load_json_safe(data_file, default={})
+                if not isinstance(disk_data, dict):
+                    disk_data = {}
+                if "sync_token" in self._data_ref:
+                    disk_data["sync_token"] = self._data_ref["sync_token"]
+                else:
+                    disk_data.pop("sync_token", None)
+                atomic_write_json(data_file, disk_data, indent=2)
         except Exception as e:
             print(f"[SyncServer] Error saving sync_token: {e}")
 
@@ -231,8 +270,12 @@ class SyncServer(threading.Thread):
                 pass
             try:
                 sock.bind(("", SYNC_DISCOVERY_PORT))
+                self.discovery_active = True
+                self.discovery_error = ""
                 print(f"[SyncServer 📡 Discovery] Auto-discovery active on UDP port {SYNC_DISCOVERY_PORT}")
             except Exception as e:
+                self.discovery_active = False
+                self.discovery_error = str(e)
                 print(f"[SyncServer ⚠️ Discovery] Could not bind UDP discovery port {SYNC_DISCOVERY_PORT}: {e}")
                 return
 
@@ -320,6 +363,9 @@ class SyncServer(threading.Thread):
         handler = _make_handler(self._data_ref, self._data_dir, self)
         try:
             self._server = _QuietHTTPServer(("0.0.0.0", self._port), handler)
+            self._port = int(self._server.server_address[1])
+            self.is_listening = True
+            self.bind_error = ""
             print("=" * 64)
             print("  🚀 WidJett LAN Sync Server Active")
             print(f"  Listening on : http://{self.local_ip}:{self._port}")
@@ -329,12 +375,16 @@ class SyncServer(threading.Thread):
             print("=" * 64)
             self._server.serve_forever()
         except OSError as e:
+            self.is_listening = False
+            self.bind_error = str(e)
             print(f"[SyncServer ❌ ERROR] Could not bind to port {self._port}: {e}")
             print(f"    👉 Port {self._port} is already in use by another process (e.g. widjett.exe or another Python instance).")
             print(f"    👉 Close existing WidJett / Python instances and restart so the updated sync server can bind to port {self._port}.")
 
     def stop(self) -> None:
         self._stopped = True
+        self.is_listening = False
+        self.discovery_active = False
         if self._discovery_sock:
             try:
                 self._discovery_sock.close()
@@ -342,16 +392,20 @@ class SyncServer(threading.Thread):
                 pass
         if self._server:
             self._server.shutdown()
+            try:
+                self._server.server_close()
+            except Exception:
+                pass
 
 
 class _QuietHTTPServer(_HTTPServerBase):
     """Threading HTTP server that concurrently handles requests and silently drops connection resets."""
     daemon_threads = True
-    allow_reuse_address = False
+    # On Windows, SO_REUSEADDR permits two live processes to double-bind the same port silently.
+    allow_reuse_address = (os.name != "nt")
 
     def server_bind(self):
-        import sys
-        if sys.platform == "win32":
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             try:
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             except Exception:
@@ -363,7 +417,10 @@ class _QuietHTTPServer(_HTTPServerBase):
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
             return  # client closed early — completely normal for mobile polling
-        super().handle_error(request, client_address)
+        try:
+            super().handle_error(request, client_address)
+        except Exception:
+            pass
 
 
 
@@ -379,23 +436,35 @@ def _make_handler(data_ref: dict, data_dir: Path, server_obj: SyncServer):
         # Silence the default access log noise in the WidJett console
         timeout = 30  # seconds — allow time for large file uploads/downloads
 
+        def address_string(self):
+            # Fast IP string without slow reverse DNS lookups (socket.getfqdn) on LAN
+            return str(self.client_address[0])
+
         def log_message(self, fmt, *args):
             # Formatted log with timestamp for visibility
             msg = fmt % args
             # Keep routine ping polling concise
             if "GET /ping" in msg:
                 return
-            import sys
-            sys.stdout.write(f"[SyncServer {time.strftime('%H:%M:%S')}] {self.address_string()} - {msg}\n")
-            sys.stdout.flush()
+            try:
+                import sys
+                if sys.stdout is not None:
+                    sys.stdout.write(f"[SyncServer {time.strftime('%H:%M:%S')}] {self.address_string()} - {msg}\n")
+                    sys.stdout.flush()
+            except Exception:
+                pass
 
         def log_error(self, fmt, *args):
             import sys
             exc = sys.exc_info()[1]
             if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
                 return
-            sys.stderr.write(f"[SyncServer ERROR {time.strftime('%H:%M:%S')}] {fmt % args}\n")
-            sys.stderr.flush()
+            try:
+                if sys.stderr is not None:
+                    sys.stderr.write(f"[SyncServer ERROR {time.strftime('%H:%M:%S')}] {fmt % args}\n")
+                    sys.stderr.flush()
+            except Exception:
+                pass
 
         # ── auth helper ───────────────────────────────────────────────────────
 
@@ -701,67 +770,64 @@ def _make_handler(data_ref: dict, data_dir: Path, server_obj: SyncServer):
 # ─── Sync bundle builder ──────────────────────────────────────────────────────
 
 def _load_json_file(path: Path) -> object:
-    """Read a JSON file; return {} or [] on error/missing."""
-    try:
-        if path.exists():
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return None
+    """Read a JSON file; return None on error/missing."""
+    return load_json_safe(path, default=None)
 
 
 def _build_sync_bundle(data_ref: dict, data_dir: Path) -> dict:
     """Assemble everything the phone needs in one response."""
-    alarms_raw     = _load_json_file(data_dir / "alarms.json") or []
-    alarms = []
-    for a in alarms_raw:
-        if not isinstance(a, dict) or not a.get("id"):
-            continue
-        item = dict(a)
-        is_active = bool(item.get("active", item.get("enabled", True)))
-        item["active"] = is_active
-        item["enabled"] = is_active
-        days_val = item.get("days", [])
-        if isinstance(days_val, int):
-            days_mask = days_val
-            days_list = [i for i in range(7) if days_mask & (1 << i)]
-        elif isinstance(days_val, list):
-            days_list = [i for i in days_val if isinstance(i, int)]
-            days_mask = sum(1 << i for i in days_list if 0 <= i < 7)
-        else:
-            days_mask = 0
-            days_list = []
-        item["days"] = days_mask
-        item["days_mask"] = days_mask
-        item["days_list"] = days_list
-        item["deleted"] = bool(item.get("deleted", False))
-        if "updated_at" not in item:
-            item["updated_at"] = time.time()
-        alarms.append(item)
+    with DATA_LOCK:
+        alarms_raw     = _load_json_file(data_dir / "alarms.json") or []
+        alarms = []
+        for a in alarms_raw:
+            if not isinstance(a, dict) or not a.get("id"):
+                continue
+            item = dict(a)
+            is_active = bool(item.get("active", item.get("enabled", True)))
+            item["active"] = is_active
+            item["enabled"] = is_active
+            days_val = item.get("days", [])
+            if isinstance(days_val, int):
+                days_mask = days_val
+                days_list = [i for i in range(7) if days_mask & (1 << i)]
+            elif isinstance(days_val, list):
+                days_list = [i for i in days_val if isinstance(i, int)]
+                days_mask = sum(1 << i for i in days_list if 0 <= i < 7)
+            else:
+                days_mask = 0
+                days_list = []
+            item["days"] = days_mask
+            item["days_mask"] = days_mask
+            item["days_list"] = days_list
+            item["deleted"] = bool(item.get("deleted", False))
+            if "updated_at" not in item:
+                item["updated_at"] = time.time()
+            alarms.append(item)
 
-    clipboard      = _load_json_file(data_dir / "clipboard_history.json") or []
-    calendar_evts  = _load_json_file(data_dir / "calendar_events.json") or {}
-    prayer_cfg     = _load_json_file(data_dir / "prayer_settings.json") or {}
+        clipboard      = _load_json_file(data_dir / "clipboard_history.json") or []
+        calendar_evts  = _load_json_file(data_dir / "calendar_events.json") or {}
+        prayer_cfg     = _load_json_file(data_dir / "prayer_settings.json") or {}
 
-    # Smart notes — whatever the notes widget stores
-    notes_raw = _load_json_file(data_dir / "notes.json") or []
-    for n in notes_raw:
-        if isinstance(n, dict):
-            n["pinned"] = bool(n.get("pinned", False))
-            n["deleted"] = bool(n.get("deleted", False))
-            if "due_date" not in n:
-                n["due_date"] = None
+        # Smart notes — whatever the notes widget stores
+        notes_raw = _load_json_file(data_dir / "notes.json") or []
+        for n in notes_raw:
+            if isinstance(n, dict):
+                n["pinned"] = bool(n.get("pinned", False))
+                n["deleted"] = bool(n.get("deleted", False))
+                if "due_date" not in n:
+                    n["due_date"] = None
 
-    return {
-        "server_time": time.time(),
-        "todos":       data_ref.get("todos", []),
-        "alarms":      alarms,
-        "clipboard":   clipboard,
-        "calendar":    calendar_evts,
-        "prayer_cfg":  prayer_cfg,
-        "notes":       notes_raw,
-    }
+        todos_snapshot = [dict(t) for t in data_ref.get("todos", [])]
+
+        return {
+            "server_time": time.time(),
+            "todos":       todos_snapshot,
+            "alarms":      alarms,
+            "clipboard":   clipboard,
+            "calendar":    calendar_evts,
+            "prayer_cfg":  prayer_cfg,
+            "notes":       notes_raw,
+        }
 
 
 # ─── Merge incoming payload ───────────────────────────────────────────────────
@@ -774,208 +840,203 @@ def _merge_sync_payload(payload: dict, data_ref: dict, data_dir: Path) -> dict:
     """
     merged = {}
 
-    # ── Todos ─────────────────────────────────────────────────────────────────
-    if "todos" in payload:
-        desktop_todos = {t.get("uuid"): t for t in data_ref.get("todos", []) if t.get("uuid")}
-        phone_todos   = {t.get("uuid"): t for t in payload["todos"] if t.get("uuid")}
-        # Merge: phone wins on newer updated_at; desktop wins otherwise
-        for uid, phone_item in phone_todos.items():
-            desktop_item = desktop_todos.get(uid)
-            if desktop_item is None:
-                desktop_todos[uid] = phone_item          # new on phone
-            elif (phone_item.get("updated_at", 0) >
-                  desktop_item.get("updated_at", 0)):
-                if "due_date" not in phone_item and "due_date" in desktop_item:
-                    phone_item["due_date"] = desktop_item["due_date"]
-                desktop_todos[uid] = phone_item          # phone is newer
-        # Re-build the list preserving order (new items appended)
-        data_ref["todos"] = list(desktop_todos.values())
-        try:
-            data_file = data_dir / "data.json"
-            disk_data = _load_json_file(data_file) or {}
-            disk_data["todos"] = data_ref["todos"]
-            with open(data_file, "w", encoding="utf-8") as f:
-                json.dump(disk_data, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"[SyncServer] Todos save failed: {e}")
-        merged["todos"] = len(desktop_todos)
-
-    # ── Calendar events ────────────────────────────────────────────────────────
-    if "calendar" in payload:
-        cal_file = data_dir / "calendar_events.json"
-        desktop_cal = _load_json_file(cal_file) or {}
-        phone_cal   = payload["calendar"]
-        # Simple dict merge — phone entries for a date win (last write)
-        desktop_cal.update(phone_cal)
-        try:
-            with open(cal_file, "w", encoding="utf-8") as f:
-                json.dump(desktop_cal, f, indent=2)
-        except Exception as e:
-            print(f"[SyncServer] Calendar save failed: {e}")
-        merged["calendar"] = len(desktop_cal)
-
-    # ── Clipboard entries ──────────────────────────────────────────────────────
-    if "clipboard" in payload:
-        cb_file = data_dir / "clipboard_history.json"
-        desktop_cb = _load_json_file(cb_file) or []
-        phone_cb   = payload["clipboard"]
-        # Deduplicate by text; phone items go at the front
-        existing_texts = {item.get("text") for item in desktop_cb}
-        new_items = [i for i in phone_cb if i.get("text") not in existing_texts]
-        combined  = new_items + desktop_cb
-        try:
-            with open(cb_file, "w", encoding="utf-8") as f:
-                json.dump(combined, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"[SyncServer] Clipboard save failed: {e}")
-        merged["clipboard"] = len(combined)
-
-    # ── Alarms ────────────────────────────────────────────────────────────────
-    if "alarms" in payload:
-        alarm_file = data_dir / "alarms.json"
-        desktop_alarms = {a.get("id"): a for a in (_load_json_file(alarm_file) or []) if a.get("id")}
-        phone_alarms   = {a.get("id"): a for a in payload["alarms"] if a.get("id")}
-        for aid, pa in phone_alarms.items():
-            da = desktop_alarms.get(aid)
-            is_active = bool(pa.get("active", pa.get("enabled", True)))
-            
-            # Normalize days to list format for desktop
-            days_raw = pa.get("days")
-            if isinstance(days_raw, int):
-                days_list = [i for i in range(7) if days_raw & (1 << i)]
-            elif isinstance(days_raw, list):
-                days_list = [i for i in days_raw if isinstance(i, int)]
-            else:
-                days_list = []
-
-            p_up = pa.get("updated_at", 0)
-            d_up = da.get("updated_at", 0) if da else 0
-
-            # Strict Last-Write-Wins: phone wins if brand new or strictly newer.
-            # On equal timestamp (within 0.5s skew), accept phone update if properties differ.
-            is_newer = (da is None) or (p_up > (d_up + 0.5))
-            is_tie = (da is not None) and (abs(p_up - d_up) <= 0.5)
-            has_changed = (da is not None) and (
-                da.get("active") != is_active or
-                da.get("days") != days_list or
-                da.get("hour") != pa.get("hour") or
-                da.get("minute") != pa.get("minute") or
-                da.get("label") != pa.get("label") or
-                da.get("deleted") != pa.get("deleted", False)
-            )
-
-            if is_newer or (is_tie and has_changed):
-                merged_alarm = dict(da or {})
-                merged_alarm.update(pa)
-                merged_alarm["id"] = aid
-                merged_alarm["active"] = is_active
-                merged_alarm["enabled"] = is_active
-                merged_alarm["days"] = days_list
-                merged_alarm["deleted"] = bool(pa.get("deleted", False))
-                merged_alarm["updated_at"] = p_up if p_up > 0 else time.time()
-                desktop_alarms[aid] = merged_alarm
-        try:
-            with open(alarm_file, "w", encoding="utf-8") as f:
-                json.dump(list(desktop_alarms.values()), f, indent=2)
-        except Exception as e:
-            print(f"[SyncServer] Alarms save failed: {e}")
-        merged["alarms"] = len(desktop_alarms)
-
-    # ── Notes ─────────────────────────────────────────────────────────────────
-    if "notes" in payload:
-        notes_file = data_dir / "notes.json"
-        desktop_notes = {n.get("id"): n for n in (_load_json_file(notes_file) or []) if n.get("id")}
-        phone_notes   = {n.get("id"): n for n in payload["notes"] if n.get("id")}
-        from datetime import datetime
-        now_iso = datetime.now().isoformat()
-        for nid, pn in phone_notes.items():
-            dn = desktop_notes.get(nid)
-            p_ts = pn.get("updatedAt", 0.0) / 1000.0  # seconds
-            d_ts = 0.0
-            if dn and dn.get("updated"):
-                try:
-                    d_ts = datetime.fromisoformat(dn["updated"]).timestamp()
-                except Exception:
-                    pass
-            
-            updated_iso = now_iso
-            if p_ts > 0:
-                try:
-                    updated_iso = datetime.fromtimestamp(p_ts).isoformat()
-                except Exception:
-                    updated_iso = now_iso
-
-            phone_deleted = bool(pn.get("deleted", False))
-            is_task_group = pn.get("is_task_group", dn.get("is_task_group", False) if dn else False)
-
-            if dn is None:
-                desktop_notes[nid] = {
-                    "id": nid,
-                    "title": pn.get("title", ""),
-                    "body": pn.get("body", ""),
-                    "color": pn.get("color", "#9d8df5"),
-                    "pinned": pn.get("pinned", False),
-                    "due_date": pn.get("due_date"),
-                    "created": updated_iso,
-                    "updated": updated_iso,
-                    "deleted": phone_deleted,
-                    "is_task_group": pn.get("is_task_group", False),
-                    "hide_in_todo": pn.get("hide_in_todo", False),
-                }
-            elif p_ts >= d_ts:
-                dn["title"] = pn.get("title", dn.get("title", ""))
-                dn["body"] = pn.get("body", dn.get("body", ""))
-                dn["updated"] = updated_iso
-                if "color" in pn:
-                    dn["color"] = pn["color"]
-                if "pinned" in pn:
-                    dn["pinned"] = pn["pinned"]
-                if "due_date" in pn:
-                    dn["due_date"] = pn["due_date"]
-                if "deleted" in pn:
-                    dn["deleted"] = phone_deleted
-                if "is_task_group" in pn:
-                    dn["is_task_group"] = pn["is_task_group"]
-                if "hide_in_todo" in pn:
-                    dn["hide_in_todo"] = pn["hide_in_todo"]
-
-                # If phone deleted the note/group, cascade to tasks referencing it
-                if phone_deleted and "todos" in data_ref:
-                    now_ts = time.time()
-                    for t in data_ref["todos"]:
-                        if t.get("note_id") == nid:
-                            if is_task_group:
-                                t["note_id"] = None
-                            else:
-                                t["deleted"] = True
-                            t["updated_at"] = now_ts
-            else:
-                if "is_task_group" in pn and "is_task_group" not in dn:
-                    dn["is_task_group"] = pn["is_task_group"]
-                if "hide_in_todo" in pn and "hide_in_todo" not in dn:
-                    dn["hide_in_todo"] = pn["hide_in_todo"]
-                if "color" in pn and "color" not in dn:
-                    dn["color"] = pn["color"]
-        try:
-            with open(notes_file, "w", encoding="utf-8") as f:
-                json.dump(list(desktop_notes.values()), f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"[SyncServer] Notes save failed: {e}")
-        merged["notes"] = len(desktop_notes)
-
-    # ── Prayer config ──────────────────────────────────────────────────────────
-    if "prayer_cfg" in payload:
-        prayer_cfg = payload["prayer_cfg"]
-        city = prayer_cfg.get("city", "").strip() if isinstance(prayer_cfg, dict) else ""
-        if city:
-            prayer_file = data_dir / "prayer_settings.json"
+    with DATA_LOCK:
+        # ── Todos ─────────────────────────────────────────────────────────────
+        if "todos" in payload:
+            desktop_todos = {t.get("uuid"): t for t in data_ref.get("todos", []) if t.get("uuid")}
+            phone_todos   = {t.get("uuid"): t for t in payload["todos"] if t.get("uuid")}
+            # Merge: phone wins on newer updated_at; desktop wins otherwise
+            for uid, phone_item in phone_todos.items():
+                desktop_item = desktop_todos.get(uid)
+                if desktop_item is None:
+                    desktop_todos[uid] = phone_item          # new on phone
+                elif (phone_item.get("updated_at", 0) >
+                      desktop_item.get("updated_at", 0)):
+                    if "due_date" not in phone_item and "due_date" in desktop_item:
+                        phone_item["due_date"] = desktop_item["due_date"]
+                    desktop_todos[uid] = phone_item          # phone is newer
+            # Re-build the list preserving order (new items appended)
+            data_ref["todos"] = list(desktop_todos.values())
             try:
-                existing = _load_json_file(prayer_file) or {}
-                existing["city"] = city
-                with open(prayer_file, "w", encoding="utf-8") as f:
-                    json.dump(existing, f, indent=2, ensure_ascii=False)
-                merged["prayer_cfg"] = city
+                data_file = data_dir / "data.json"
+                disk_data = _load_json_file(data_file) or {}
+                disk_data["todos"] = data_ref["todos"]
+                atomic_write_json(data_file, disk_data, indent=2)
             except Exception as e:
-                print(f"[SyncServer] Prayer config save failed: {e}")
+                print(f"[SyncServer] Todos save failed: {e}")
+            merged["todos"] = len(desktop_todos)
+
+        # ── Calendar events ───────────────────────────────────────────────────
+        if "calendar" in payload:
+            cal_file = data_dir / "calendar_events.json"
+            desktop_cal = _load_json_file(cal_file) or {}
+            phone_cal   = payload["calendar"]
+            # Simple dict merge — phone entries for a date win (last write)
+            desktop_cal.update(phone_cal)
+            try:
+                atomic_write_json(cal_file, desktop_cal, indent=2)
+            except Exception as e:
+                print(f"[SyncServer] Calendar save failed: {e}")
+            merged["calendar"] = len(desktop_cal)
+
+        # ── Clipboard entries ─────────────────────────────────────────────────
+        if "clipboard" in payload:
+            cb_file = data_dir / "clipboard_history.json"
+            desktop_cb = _load_json_file(cb_file) or []
+            phone_cb   = payload["clipboard"]
+            # Deduplicate by text; phone items go at the front
+            existing_texts = {item.get("text") for item in desktop_cb}
+            new_items = [i for i in phone_cb if i.get("text") not in existing_texts]
+            combined  = new_items + desktop_cb
+            try:
+                atomic_write_json(cb_file, combined, indent=2)
+            except Exception as e:
+                print(f"[SyncServer] Clipboard save failed: {e}")
+            merged["clipboard"] = len(combined)
+
+        # ── Alarms ────────────────────────────────────────────────────────────
+        if "alarms" in payload:
+            alarm_file = data_dir / "alarms.json"
+            desktop_alarms = {a.get("id"): a for a in (_load_json_file(alarm_file) or []) if a.get("id")}
+            phone_alarms   = {a.get("id"): a for a in payload["alarms"] if a.get("id")}
+            for aid, pa in phone_alarms.items():
+                da = desktop_alarms.get(aid)
+                is_active = bool(pa.get("active", pa.get("enabled", True)))
+
+                # Normalize days to list format for desktop
+                days_raw = pa.get("days")
+                if isinstance(days_raw, int):
+                    days_list = [i for i in range(7) if days_raw & (1 << i)]
+                elif isinstance(days_raw, list):
+                    days_list = [i for i in days_raw if isinstance(i, int)]
+                else:
+                    days_list = []
+
+                p_up = pa.get("updated_at", 0)
+                d_up = da.get("updated_at", 0) if da else 0
+
+                # Strict Last-Write-Wins: phone wins if brand new or strictly newer.
+                # On equal timestamp (within 0.5s skew), accept phone update if properties differ.
+                is_newer = (da is None) or (p_up > (d_up + 0.5))
+                is_tie = (da is not None) and (abs(p_up - d_up) <= 0.5)
+                has_changed = (da is not None) and (
+                    da.get("active") != is_active or
+                    da.get("days") != days_list or
+                    da.get("hour") != pa.get("hour") or
+                    da.get("minute") != pa.get("minute") or
+                    da.get("label") != pa.get("label") or
+                    da.get("deleted") != pa.get("deleted", False)
+                )
+
+                if is_newer or (is_tie and has_changed):
+                    merged_alarm = dict(da or {})
+                    merged_alarm.update(pa)
+                    merged_alarm["id"] = aid
+                    merged_alarm["active"] = is_active
+                    merged_alarm["enabled"] = is_active
+                    merged_alarm["days"] = days_list
+                    merged_alarm["deleted"] = bool(pa.get("deleted", False))
+                    merged_alarm["updated_at"] = p_up if p_up > 0 else time.time()
+                    desktop_alarms[aid] = merged_alarm
+            try:
+                atomic_write_json(alarm_file, list(desktop_alarms.values()), indent=2)
+            except Exception as e:
+                print(f"[SyncServer] Alarms save failed: {e}")
+            merged["alarms"] = len(desktop_alarms)
+
+        # ── Notes ─────────────────────────────────────────────────────────────
+        if "notes" in payload:
+            notes_file = data_dir / "notes.json"
+            desktop_notes = {n.get("id"): n for n in (_load_json_file(notes_file) or []) if n.get("id")}
+            phone_notes   = {n.get("id"): n for n in payload["notes"] if n.get("id")}
+            from datetime import datetime
+            now_iso = datetime.now().isoformat()
+            for nid, pn in phone_notes.items():
+                dn = desktop_notes.get(nid)
+                p_ts = pn.get("updatedAt", 0.0) / 1000.0  # seconds
+                d_ts = 0.0
+                if dn and dn.get("updated"):
+                    try:
+                        d_ts = datetime.fromisoformat(dn["updated"]).timestamp()
+                    except Exception:
+                        pass
+
+                updated_iso = now_iso
+                if p_ts > 0:
+                    try:
+                        updated_iso = datetime.fromtimestamp(p_ts).isoformat()
+                    except Exception:
+                        updated_iso = now_iso
+
+                phone_deleted = bool(pn.get("deleted", False))
+                is_task_group = pn.get("is_task_group", dn.get("is_task_group", False) if dn else False)
+
+                if dn is None:
+                    desktop_notes[nid] = {
+                        "id": nid,
+                        "title": pn.get("title", ""),
+                        "body": pn.get("body", ""),
+                        "color": pn.get("color", "#9d8df5"),
+                        "pinned": pn.get("pinned", False),
+                        "due_date": pn.get("due_date"),
+                        "created": updated_iso,
+                        "updated": updated_iso,
+                        "deleted": phone_deleted,
+                        "is_task_group": pn.get("is_task_group", False),
+                        "hide_in_todo": pn.get("hide_in_todo", False),
+                    }
+                elif p_ts >= d_ts:
+                    dn["title"] = pn.get("title", dn.get("title", ""))
+                    dn["body"] = pn.get("body", dn.get("body", ""))
+                    dn["updated"] = updated_iso
+                    if "color" in pn:
+                        dn["color"] = pn["color"]
+                    if "pinned" in pn:
+                        dn["pinned"] = pn["pinned"]
+                    if "due_date" in pn:
+                        dn["due_date"] = pn["due_date"]
+                    if "deleted" in pn:
+                        dn["deleted"] = phone_deleted
+                    if "is_task_group" in pn:
+                        dn["is_task_group"] = pn["is_task_group"]
+                    if "hide_in_todo" in pn:
+                        dn["hide_in_todo"] = pn["hide_in_todo"]
+
+                    # If phone deleted the note/group, cascade to tasks referencing it
+                    if phone_deleted and "todos" in data_ref:
+                        now_ts = time.time()
+                        for t in data_ref["todos"]:
+                            if t.get("note_id") == nid:
+                                if is_task_group:
+                                    t["note_id"] = None
+                                else:
+                                    t["deleted"] = True
+                                t["updated_at"] = now_ts
+                else:
+                    if "is_task_group" in pn and "is_task_group" not in dn:
+                        dn["is_task_group"] = pn["is_task_group"]
+                    if "hide_in_todo" in pn and "hide_in_todo" not in dn:
+                        dn["hide_in_todo"] = pn["hide_in_todo"]
+                    if "color" in pn and "color" not in dn:
+                        dn["color"] = pn["color"]
+            try:
+                atomic_write_json(notes_file, list(desktop_notes.values()), indent=2)
+            except Exception as e:
+                print(f"[SyncServer] Notes save failed: {e}")
+            merged["notes"] = len(desktop_notes)
+
+        # ── Prayer config ─────────────────────────────────────────────────────
+        if "prayer_cfg" in payload:
+            prayer_cfg = payload["prayer_cfg"]
+            city = prayer_cfg.get("city", "").strip() if isinstance(prayer_cfg, dict) else ""
+            if city:
+                prayer_file = data_dir / "prayer_settings.json"
+                try:
+                    existing = _load_json_file(prayer_file) or {}
+                    existing["city"] = city
+                    atomic_write_json(prayer_file, existing, indent=2)
+                    merged["prayer_cfg"] = city
+                except Exception as e:
+                    print(f"[SyncServer] Prayer config save failed: {e}")
 
     return merged

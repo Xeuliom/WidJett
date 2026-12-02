@@ -16,6 +16,9 @@ watchdog>=3.0.0
 # Process/CPU/memory info (used in radar/system widgets)
 psutil>=5.9.0
 
+# HTTP client (used by Prayer Times widget)
+requests>=2.31.0
+
 # QR code generation dependencies for pairing
 qrcode[pil]>=7.4.2
 

@@ -319,20 +319,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         _syncStatus.value = "ok"
-        
+
         // Update home screen widgets
-        com.widjett.app.widget.WidgetDataStore.updateWidgetData(
-            getApplication(),
-            todos.value,
-            _prayerTimes.value,
-            System.currentTimeMillis(),
-            _hijriDate.value
-        )
-        // Trigger Glance update
-        val intent = android.content.Intent(getApplication(), com.widjett.app.widget.WidJettGlanceReceiver::class.java).apply {
-            action = "com.widjett.app.UPDATE_WIDGETS"
-        }
-        getApplication<android.app.Application>().sendBroadcast(intent)
+        refreshHomeWidgets(System.currentTimeMillis())
     }
 
     /** Force an immediate full sync (e.g. pull-to-refresh). */
@@ -524,17 +513,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 PrayerTime(name, parsed)
                             }
                             _prayerTimes.value = list
-                            com.widjett.app.widget.WidgetDataStore.updateWidgetData(
-                                getApplication(),
-                                todos.value,
-                                list,
-                                System.currentTimeMillis(),
-                                _hijriDate.value
-                            )
-                            val widgetIntent = android.content.Intent(getApplication(), com.widjett.app.widget.WidJettGlanceReceiver::class.java).apply {
-                                action = "com.widjett.app.UPDATE_WIDGETS"
-                            }
-                            getApplication<android.app.Application>().sendBroadcast(widgetIntent)
+                            refreshHomeWidgets()
                             return@withContext
                         }
                     }
@@ -583,17 +562,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (list != null) {
                     _prayerTimes.value = list
-                    com.widjett.app.widget.WidgetDataStore.updateWidgetData(
-                        getApplication(),
-                        todos.value,
-                        list,
-                        System.currentTimeMillis(),
-                        _hijriDate.value
-                    )
-                    val widgetIntent = android.content.Intent(getApplication(), com.widjett.app.widget.WidJettGlanceReceiver::class.java).apply {
-                        action = "com.widjett.app.UPDATE_WIDGETS"
-                    }
-                    getApplication<android.app.Application>().sendBroadcast(widgetIntent)
+                    refreshHomeWidgets()
                 }
             } else {
                 println("[PrayerFetch] API error code=${json.optInt("code")} for city=$city")
@@ -730,8 +699,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    /** Mark local data as dirty; the next 3-second poll will push it. */
+    private fun refreshHomeWidgets(lastSyncTs: Long = 0L) {
+        viewModelScope.launch {
+            com.widjett.app.widget.WidgetDataStore.updateWidgetData(
+                getApplication(),
+                todos.value,
+                _prayerTimes.value,
+                lastSyncTs,
+                _hijriDate.value
+            )
+            com.widjett.app.widget.WidgetUpdater.refreshAll(getApplication())
+        }
+    }
+
+    /** Mark local data as dirty; the next 1.5-second poll will push it. */
     private fun markLocalDirty() {
         _localDirtyTs = System.currentTimeMillis()
+        refreshHomeWidgets()
     }
 }

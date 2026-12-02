@@ -537,6 +537,7 @@ class SyncRepository(
 
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext SyncResult.Error("HTTP ${resp.code}")
+                prefs.edit().putLong("last_sync_ts", System.currentTimeMillis()).apply()
                 val respStr = resp.body?.string() ?: ""
                 val lm = try {
                     val map = gson.fromJson<Map<String, Any>>(respStr, object : TypeToken<Map<String, Any>>() {}.type)

@@ -10,6 +10,38 @@
 import sys
 import json
 import os
+from pathlib import Path
+
+# ── Ensure stdout/stderr exist in frozen windowed (noconsole) mode ────────────
+if sys.stdout is None or sys.stderr is None:
+    try:
+        _app_data = os.environ.get('APPDATA')
+        _base = Path(_app_data) if _app_data else Path.home()
+        _log_dir = _base / "widjett"
+        _log_dir.mkdir(parents=True, exist_ok=True)
+        _log_file = _log_dir / "widjett.log"
+    except Exception:
+        _log_file = None
+
+    class _SafeStream:
+        def __init__(self, target):
+            self.target = target
+        def write(self, text):
+            if self.target:
+                try:
+                    with open(self.target, "a", encoding="utf-8") as f:
+                        f.write(text)
+                except Exception:
+                    pass
+        def flush(self):
+            pass
+        def isatty(self):
+            return False
+
+    if sys.stdout is None:
+        sys.stdout = _SafeStream(_log_file)
+    if sys.stderr is None:
+        sys.stderr = _SafeStream(_log_file)
 import threading
 import winsound
 import hashlib
@@ -20,7 +52,6 @@ import time
 import winreg
 from collections import deque
 from datetime import datetime, timedelta
-from pathlib import Path
 
 # ── Optional heavy dependencies — imported lazily so the app still
 # launches even if a package is missing (widgets just show an error label)
@@ -92,6 +123,12 @@ except ImportError:
 
 import uuid as _uuid_mod
 
+from widgets.common import DATA_LOCK, atomic_write_json, load_json_safe, pick_date_dialog
+from widgets.audio import (
+    ensure_appdata_asset, get_takbir_wav_path, is_adhan_playing,
+    play_adhan, play_reminder_chime, stop_adhan, stop_all_sounds,
+)
+
 
 # ── High-DPI flags MUST be set BEFORE QApplication is created ────────────────
 from PyQt5.QtCore import Qt
@@ -105,13 +142,14 @@ from PyQt5.QtWidgets import (
     QDialog, QTextEdit, QFormLayout, QDialogButtonBox,
     QSystemTrayIcon, QMenu, QAction, QFrame, QSizePolicy,
     QCheckBox, QTabWidget, QColorDialog, QComboBox, QGridLayout,
+    QSlider, QFileDialog,
 )
 from PyQt5.QtCore import (
-    QTimer, QPoint, pyqtSignal, QEvent, QSize, QObject,
+    QTimer, QPoint, QRect, pyqtSignal, QEvent, QSize, QObject,
 )
 from PyQt5.QtGui import (
     QIcon, QColor, QPixmap, QCursor, QPainter, QPen, QBrush, QFont,
-    QLinearGradient, QImage,
+    QLinearGradient, QImage, QFontMetrics,
 )
 from PyQt5.QtWidgets import (
     QProgressBar, QScrollArea, QToolTip, QStackedWidget
@@ -134,27 +172,8 @@ def get_data_dir() -> Path:
     return dir_path
 
 def get_alarm_wav_path() -> Path:
-    """
-    Returns a stable, permanent path to alarm.wav inside the app data directory.
-
-    When running as a frozen one-file EXE, PyInstaller extracts bundled assets
-    to a *temporary* folder (sys._MEIPASS) that is deleted on exit.  Passing
-    such a path to winsound.PlaySound with SND_ASYNC is unreliable because
-    Windows keeps an internal handle open after PlaySound returns, and the file
-    may have been cleaned up by the time it's actually read.
-
-    Instead we copy alarm.wav into %APPDATA%\\widjett\\ once (or whenever the
-    bundled copy is newer), so the path is always predictable and writable.
-    """
-    dest = get_data_dir() / "alarm.wav"
-    try:
-        src = get_asset_path("alarm.wav")  # _MEIPASS when frozen, project dir otherwise
-        if src.exists() and not dest.exists():
-            import shutil
-            shutil.copy2(str(src), str(dest))
-    except Exception as e:
-        print(f"[WARN] Could not copy alarm.wav: {e}")
-    return dest
+    """Return a persistent copy of alarm.wav inside APPDATA so async playback is safe."""
+    return ensure_appdata_asset("alarm.wav", get_asset_path("alarm.wav"), get_data_dir())
 
 
 DATA_FILE = get_data_dir() / "data.json"
@@ -165,36 +184,34 @@ MONTHS = [
 ]
 
 def load_data() -> dict:
-    if DATA_FILE.exists():
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
+    with DATA_LOCK:
+        data = load_json_safe(DATA_FILE, default=None)
+        if not isinstance(data, dict):
             data = {"widgets": [], "todos": []}
-    else:
-        data = {"widgets": [], "todos": []}
-    # ── UUID migration — add uuid + updated_at to any todo that lacks them ──
-    changed = False
-    now_ts = time.time()
-    for todo in data.get("todos", []):
-        if not todo.get("uuid"):
-            todo["uuid"] = str(_uuid_mod.uuid4())
-            changed = True
-        if not todo.get("updated_at"):
-            todo["updated_at"] = now_ts
-            changed = True
-    if changed:
-        try:
-            with open(DATA_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
-    return data
+        # ── UUID migration — add uuid + updated_at to any todo that lacks them ──
+        changed = False
+        now_ts = time.time()
+        for todo in data.get("todos", []):
+            if not todo.get("uuid"):
+                todo["uuid"] = str(_uuid_mod.uuid4())
+                changed = True
+            if not todo.get("updated_at"):
+                todo["updated_at"] = now_ts
+                changed = True
+        if changed:
+            try:
+                atomic_write_json(DATA_FILE, data, indent=2)
+            except Exception:
+                pass
+        return data
 
 def save_data(data: dict) -> None:
     try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        with DATA_LOCK:
+            snapshot = dict(data)
+            snapshot["todos"] = [dict(t) for t in data.get("todos", [])]
+            snapshot["widgets"] = [dict(w) for w in data.get("widgets", [])]
+            atomic_write_json(DATA_FILE, snapshot, indent=2)
     except Exception as e:
         print(f"[WARN] Could not save: {e}")
 
@@ -432,6 +449,25 @@ QProgressBar::chunk {{
     background: rgba(255,255,255,3);
     border-color: rgba(255,255,255,7);
 }}
+QPushButton#HubWidgetCloseBtn {{
+    background: rgba(235, 75, 75, 28);
+    border: 1px solid rgba(235, 75, 75, 75);
+    border-radius: 10px;
+    color: #ff8a8a;
+    font-size: 13px;
+    font-weight: 700;
+    min-width: 38px;
+    max-width: 38px;
+    padding: 0;
+}}
+QPushButton#HubWidgetCloseBtn:hover {{
+    background: rgba(235, 75, 75, 210);
+    border-color: #ff5c6c;
+    color: white;
+}}
+QPushButton#HubWidgetCloseBtn:pressed {{
+    background: rgba(200, 50, 50, 240);
+}}
 """
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -461,6 +497,7 @@ class FloatingWidget(QWidget):
     # Set by Launcher after creation so all widgets can show the hub
     show_hub: object = None
     request_spawn_widget = pyqtSignal(str)
+    request_focus_item   = pyqtSignal(str, str)
 
     def __init__(self, title: str, widget_id: str, data_ref: dict,
                  x: int = 200, y: int = 200, parent=None):
@@ -476,14 +513,23 @@ class FloatingWidget(QWidget):
         self._drag_pos   = QPoint()
         self._dragging   = False
 
-        self._minimized = False
+        self._minimized  = False
+        self._pos_locked = False
+        self._opacity    = 1.0
         for w in self._data_ref.get("widgets", []):
             if w.get("id") == self._widget_id:
-                self._minimized = w.get("minimized", False)
+                self._minimized  = w.get("minimized", False)
+                self._pos_locked = bool(w.get("pos_locked", False))
+                try:
+                    self._opacity = max(0.25, min(1.0, float(w.get("opacity", 1.0))))
+                except (TypeError, ValueError):
+                    self._opacity = 1.0
                 break
 
         self._build_ui()
         self._apply_minimized_state()
+        self._apply_position_lock_ui()
+        self.setWindowOpacity(self._opacity)
         self.move(x, y)
 
     # ── layout ────────────────────────────────────────────────────────────────
@@ -535,7 +581,7 @@ class FloatingWidget(QWidget):
                 f"  background: qlineargradient("
                 f"    x1:0, y1:0, x2:1, y2:0,"
                 f"    stop:0 rgba({hr[0]},{hr[1]},{hr[2]},{hr[3]}),"
-                f"    stop:1 rgba({hr[0]},{hr[1]},{hr[2]}, max(0, {hr[3]} - 30))"
+                f"    stop:1 rgba({hr[0]},{hr[1]},{hr[2]},{max(0, hr[3] - 30)})"
                 f"  );"
                 f"  border-top-left-radius: 16px;"
                 f"  border-top-right-radius: 16px;"
@@ -552,14 +598,16 @@ class FloatingWidget(QWidget):
         bar.setObjectName("TitleBar")
         bar.setFixedHeight(36)
         bar.setCursor(QCursor(Qt.SizeAllCursor))
+        bar.setContextMenuPolicy(Qt.CustomContextMenu)
+        bar.customContextMenuRequested.connect(self._show_title_context_menu)
 
         h = QHBoxLayout(bar)
         h.setContentsMargins(10, 0, 6, 0)
         h.setSpacing(4)
 
-        lbl = QLabel(self._title.upper())
-        lbl.setObjectName("TitleLabel")
-        h.addWidget(lbl)
+        self._title_lbl = QLabel(self._title.upper())
+        self._title_lbl.setObjectName("TitleLabel")
+        h.addWidget(self._title_lbl)
         h.addStretch()
 
         # Hub button — opens/raises the Launcher window
@@ -616,7 +664,7 @@ class FloatingWidget(QWidget):
             self._pin_btn.setText("📍")   # upright pin = locked/active
             self._pin_btn.setToolTip("Unpin — click to disable Always on Top")
         else:
-            self._title_bar.setStyleSheet("")  # revert to global QSS
+            self._apply_saved_colors()
             self._pin_btn.setText("📌")
             self._pin_btn.setToolTip("Pin — Always on Top")
 
@@ -637,18 +685,86 @@ class FloatingWidget(QWidget):
 
         # Restore position and reveal
         self.move(pos)
+        self.setWindowOpacity(self._opacity)
         self.show()
         self._save_position()
+
+    def _apply_position_lock_ui(self) -> None:
+        if hasattr(self, "_title_bar"):
+            self._title_bar.setCursor(QCursor(Qt.ArrowCursor if self._pos_locked else Qt.SizeAllCursor))
+        if hasattr(self, "_title_lbl"):
+            base_t = self._title.upper()
+            self._title_lbl.setText(f"🔒 {base_t}" if self._pos_locked else base_t)
+
+    def _toggle_position_lock(self) -> None:
+        self._pos_locked = not self._pos_locked
+        self._apply_position_lock_ui()
+        self._save_position()
+
+    def _set_widget_opacity(self, value: float) -> None:
+        self._opacity = max(0.25, min(1.0, float(value)))
+        self.setWindowOpacity(self._opacity)
+        self._save_position()
+
+    def _show_title_context_menu(self, pos: QPoint) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(f"""
+            QMenu {{
+                background-color: #1a1a2e;
+                border: 1px solid rgba(255,255,255,25);
+                border-radius: 8px;
+                padding: 4px;
+                color: {C_TEXT};
+            }}
+            QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
+            QMenu::item:selected {{ background-color: {C_ACCENT}; color: white; }}
+        """)
+
+        lock_act = menu.addAction("🔒  Lock Position")
+        lock_act.setCheckable(True)
+        lock_act.setChecked(self._pos_locked)
+
+        pin_act = menu.addAction("📌  Always on Top")
+        pin_act.setCheckable(True)
+        pin_act.setChecked(self._pinned)
+
+        min_act = menu.addAction("□  Restore" if self._minimized else "—  Minimize")
+
+        op_menu = menu.addMenu("🌫  Opacity")
+        op_menu.setStyleSheet(menu.styleSheet())
+        op_actions = {}
+        for pct in (100, 90, 75, 55, 35):
+            val = pct / 100.0
+            act = op_menu.addAction(f"{pct}%")
+            act.setCheckable(True)
+            act.setChecked(abs(self._opacity - val) < 0.05)
+            op_actions[act] = val
+
+        chosen = menu.exec_(self._title_bar.mapToGlobal(pos))
+        if chosen == lock_act:
+            self._toggle_position_lock()
+        elif chosen == pin_act:
+            self._pin_btn.setChecked(not self._pinned)
+            self._toggle_pin(not self._pinned)
+        elif chosen == min_act:
+            self._toggle_minimize()
+        elif chosen in op_actions:
+            self._set_widget_opacity(op_actions[chosen])
 
     # ── dragging ──────────────────────────────────────────────────────────────
 
     def eventFilter(self, obj, event):
         if obj is self._title_bar:
             if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                if self._pos_locked:
+                    return True
                 self._dragging = True
                 self._drag_pos = event.globalPos() - self.frameGeometry().topLeft()
                 return True
             elif event.type() == QEvent.MouseMove and self._dragging:
+                if self._pos_locked:
+                    self._dragging = False
+                    return True
                 new_pos = event.globalPos() - self._drag_pos
                 
                 # Screen snapping logic
@@ -721,11 +837,14 @@ class FloatingWidget(QWidget):
 
     def _save_position(self) -> None:
         pos = self.pos()
-        for w in self._data_ref["widgets"]:
-            if w.get("id") == self._widget_id:
-                w["x"], w["y"] = pos.x(), pos.y()
-                w["minimized"] = getattr(self, "_minimized", False)
-                break
+        with DATA_LOCK:
+            for w in self._data_ref.get("widgets", []):
+                if w.get("id") == self._widget_id:
+                    w["x"], w["y"] = pos.x(), pos.y()
+                    w["minimized"]  = getattr(self, "_minimized", False)
+                    w["pos_locked"] = getattr(self, "_pos_locked", False)
+                    w["opacity"]    = round(getattr(self, "_opacity", 1.0), 2)
+                    break
         save_data(self._data_ref)
 
     def _toggle_minimize(self) -> None:
@@ -842,6 +961,11 @@ class ClockWidget(FloatingWidget):
         self._time_lbl.setText(now.strftime("%H:%M:%S"))
         self._date_lbl.setText(f"{now.day:02d} {MONTHS[now.month]} {now.year}")
 
+    def closeEvent(self, event) -> None:
+        if hasattr(self, "_timer"):
+            self._timer.stop()
+        super().closeEvent(event)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Timer Widget  (multiple instances allowed)
@@ -850,18 +974,12 @@ class ClockWidget(FloatingWidget):
 ALARMS_FILE = get_data_dir() / "alarms.json"
 
 def _load_alarms() -> list:
-    try:
-        if ALARMS_FILE.exists():
-            with open(ALARMS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return []
+    data = load_json_safe(ALARMS_FILE, default=[])
+    return data if isinstance(data, list) else []
 
 def _save_alarms(alarms: list) -> None:
     try:
-        with open(ALARMS_FILE, "w", encoding="utf-8") as f:
-            json.dump(alarms, f, indent=2)
+        atomic_write_json(ALARMS_FILE, alarms, indent=2)
     except Exception as e:
         print(f"[Alarm] Save failed: {e}")
 
@@ -885,7 +1003,7 @@ class TimerWidget(FloatingWidget):
                 QTabWidget::pane {{
                     border: 1px solid rgba(255,255,255,40);
                     border-radius: 10px;
-                    background: rgba({br[0]},{br[1]},{br[2]}, max(0, {br[3]} - 40));
+                    background: rgba({br[0]},{br[1]},{br[2]},{max(0, br[3] - 40)});
                 }}
                 QTabBar::tab {{
                     background: rgba(255,255,255,6);
@@ -900,7 +1018,7 @@ class TimerWidget(FloatingWidget):
                     margin-right: 3px;
                 }}
                 QTabBar::tab:selected {{
-                    background: rgba({hr[0]},{hr[1]},{hr[2]}, max(0, {hr[3]} - 30));
+                    background: rgba({hr[0]},{hr[1]},{hr[2]},{max(0, hr[3] - 30)});
                     color: {C_TEXT};
                     border: 1px solid rgba({hr[0]},{hr[1]},{hr[2]}, 200);
                 }}
@@ -1531,6 +1649,13 @@ class TimerWidget(FloatingWidget):
         self._t_display.style().unpolish(self._t_display)
         self._t_display.style().polish(self._t_display)
 
+    def start_countdown(self, minutes: int, seconds: int = 0) -> None:
+        self._t_reset()
+        self._tab_widget.setCurrentIndex(0)
+        self._t_min_spin.setValue(max(0, min(99, minutes)))
+        self._t_sec_spin.setValue(max(0, min(59, seconds)))
+        self._t_start()
+
     def _on_close(self) -> None:
         self._t_stop_alarm()
         self._a_stop()
@@ -1543,22 +1668,12 @@ class TimerWidget(FloatingWidget):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def load_notes_file() -> list:
-    notes_file = get_data_dir() / "notes.json"
-    if notes_file.exists():
-        try:
-            with open(notes_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return data
-        except Exception:
-            pass
-    return []
+    data = load_json_safe(get_data_dir() / "notes.json", default=[])
+    return data if isinstance(data, list) else []
 
 def save_notes_file(notes: list) -> None:
-    notes_file = get_data_dir() / "notes.json"
     try:
-        with open(notes_file, "w", encoding="utf-8") as f:
-            json.dump(notes, f, indent=2, ensure_ascii=False)
+        atomic_write_json(get_data_dir() / "notes.json", notes, indent=2)
     except Exception as e:
         print(f"[Notes] Save error: {e}")
 
@@ -2000,6 +2115,7 @@ class ManageGroupsDialog(QDialog):
                         border: 1px solid rgba(255, 255, 255, 15);
                         border-radius: 6px;
                         font-size: 12px;
+                        padding: 0px;
                         color: rgba(255, 255, 255, 70);
                     }
                     QPushButton:hover {
@@ -2092,19 +2208,59 @@ class ManageGroupsDialog(QDialog):
 #  Todo Widget  (singleton — only one allowed)
 # ─────────────────────────────────────────────────────────────────────────────
 
-class TodoItemWidget(QWidget):
-    toggled        = pyqtSignal(int, bool)
-    edit_requested = pyqtSignal(int)
-    del_requested  = pyqtSignal(int)
-    date_changed   = pyqtSignal(int, str)
+def _text_advance(fm: QFontMetrics, s: str) -> int:
+    return fm.horizontalAdvance(s) if hasattr(fm, "horizontalAdvance") else fm.width(s)
 
-    def __init__(self, index: int, task: dict, parent=None):
+
+def _wrap_long_tokens(text: str, fm: QFontMetrics, max_w: int) -> str:
+    """Insert line breaks only inside single unbroken words wider than max_w."""
+    if not text or max_w <= 20:
+        return text
+    limit = max(20, max_w - 4)
+    out_lines = []
+    for line in text.split("\n"):
+        if _text_advance(fm, line) <= limit:
+            out_lines.append(line)
+            continue
+        new_parts = []
+        for tok in line.split(" "):
+            if _text_advance(fm, tok) <= limit:
+                new_parts.append(tok)
+            else:
+                chunk = ""
+                chunks = []
+                for ch in tok:
+                    if chunk and _text_advance(fm, chunk + ch) > limit:
+                        chunks.append(chunk)
+                        chunk = ch
+                    else:
+                        chunk += ch
+                if chunk:
+                    chunks.append(chunk)
+                new_parts.append("\n".join(chunks))
+        out_lines.append(" ".join(new_parts))
+    return "\n".join(out_lines)
+
+
+class TodoItemWidget(QWidget):
+    toggled              = pyqtSignal(int, bool)
+    edit_requested       = pyqtSignal(int)
+    del_requested        = pyqtSignal(int)
+    date_changed         = pyqtSignal(int, str)
+    move_requested       = pyqtSignal(int, int)     # (index, -1/+1)
+    move_group_requested = pyqtSignal(int, object)  # (index, target_note_id)
+
+    def __init__(self, index: int, task: dict, groups: list = None, parent=None):
         super().__init__(parent)
-        self._index = index
-        self._task  = task
+        self._index  = index
+        self._task   = task
+        self._groups = groups or []
+        self._desc_lbl = None
         self._build()
 
     def _build(self) -> None:
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
         self.setStyleSheet("""
             QWidget#TodoItemContainer {
                 background: rgba(255, 255, 255, 6);
@@ -2127,8 +2283,13 @@ class TodoItemWidget(QWidget):
         h.setSpacing(8)
 
         self._chk = QCheckBox()
+        self._chk.setFixedSize(20, 20)
         self._chk.setChecked(self._task.get("done", False))
         self._chk.setStyleSheet(f"""
+            QCheckBox {{
+                spacing: 0px;
+                background: transparent;
+            }}
             QCheckBox::indicator {{
                 width: 17px;
                 height: 17px;
@@ -2148,11 +2309,32 @@ class TodoItemWidget(QWidget):
         self._chk.stateChanged.connect(self._on_toggle)
         h.addWidget(self._chk)
 
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+
         self._lbl = QLabel(self._task.get("title", ""))
+        self._lbl.setTextFormat(Qt.PlainText)
         self._lbl.setWordWrap(True)
-        self._lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        text_col.addWidget(self._lbl)
+
+        raw_desc = (self._task.get("description") or "").strip()
+        if raw_desc:
+            single_desc = " ".join(raw_desc.splitlines())
+            preview_desc = single_desc if len(single_desc) <= 140 else single_desc[:137] + "…"
+            self._desc_preview = preview_desc
+            self._desc_lbl = QLabel(preview_desc)
+            self._desc_lbl.setTextFormat(Qt.PlainText)
+            self._desc_lbl.setWordWrap(True)
+            self._desc_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            self.setToolTip(raw_desc[:500])
+            text_col.addWidget(self._desc_lbl)
+        else:
+            self._desc_preview = ""
+
         self._refresh_style()
-        h.addWidget(self._lbl)
+        h.addLayout(text_col, 1)
 
         due_date = self._task.get("due_date")
         if due_date:
@@ -2213,6 +2395,7 @@ class TodoItemWidget(QWidget):
                     font-size: 11px;
                     background: transparent;
                     border: none;
+                    padding: 0px;
                     color: {C_TEXT_DIM};
                     border-radius: 6px;
                 }}
@@ -2223,13 +2406,14 @@ class TodoItemWidget(QWidget):
         self._date_btn.clicked.connect(self._pick_date)
         h.addWidget(self._date_btn)
 
-        edit_btn = QPushButton("✏️")
-        edit_btn.setFixedSize(24, 24)
-        edit_btn.setToolTip("Edit task")
-        edit_btn.setStyleSheet(f"""
+        self._edit_btn = QPushButton("✏️")
+        self._edit_btn.setFixedSize(24, 24)
+        self._edit_btn.setToolTip("Edit task")
+        self._edit_btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent;
                 border: none;
+                padding: 0px;
                 font-size: 11px;
                 border-radius: 5px;
                 color: {C_TEXT_DIM};
@@ -2238,16 +2422,17 @@ class TodoItemWidget(QWidget):
                 background: rgba(255,255,255,20);
             }}
         """)
-        edit_btn.clicked.connect(lambda: self.edit_requested.emit(self._index))
-        h.addWidget(edit_btn)
+        self._edit_btn.clicked.connect(lambda: self.edit_requested.emit(self._index))
+        h.addWidget(self._edit_btn)
 
-        del_btn = QPushButton("🗑️")
-        del_btn.setFixedSize(24, 24)
-        del_btn.setToolTip("Delete task")
-        del_btn.setStyleSheet(f"""
+        self._del_btn = QPushButton("🗑️")
+        self._del_btn.setFixedSize(24, 24)
+        self._del_btn.setToolTip("Delete task")
+        self._del_btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent;
                 border: none;
+                padding: 0px;
                 font-size: 11px;
                 border-radius: 5px;
                 color: {C_TEXT_DIM};
@@ -2257,10 +2442,56 @@ class TodoItemWidget(QWidget):
                 color: #f87171;
             }}
         """)
-        del_btn.clicked.connect(lambda: self.del_requested.emit(self._index))
-        h.addWidget(del_btn)
+        self._del_btn.clicked.connect(lambda: self.del_requested.emit(self._index))
+        h.addWidget(self._del_btn)
 
         outer_layout.addWidget(container)
+
+    def _controls_width(self) -> int:
+        chk_w  = max(self._chk.minimumWidth(), self._chk.sizeHint().width(), 20)
+        date_w = max(self._date_btn.minimumWidth(), self._date_btn.sizeHint().width(), 24)
+        edit_w = max(self._edit_btn.minimumWidth(), self._edit_btn.sizeHint().width(), 24)
+        del_w  = max(self._del_btn.minimumWidth(), self._del_btn.sizeHint().width(), 24)
+        # outer margins (4) + container border (2) + inner margins (16) + 4 layout gaps (32)
+        return 54 + chk_w + date_w + edit_w + del_w
+
+    def _label_font_metrics(self) -> QFontMetrics:
+        self._lbl.ensurePolished()
+        return QFontMetrics(self._lbl.font())
+
+    def ideal_row_width(self) -> int:
+        fm = self._label_font_metrics()
+        title = self._task.get("title", "")
+        lines = title.split("\n") if title else [""]
+        text_w = max(_text_advance(fm, line) for line in lines)
+        if self._desc_lbl is not None and self._desc_preview:
+            self._desc_lbl.ensurePolished()
+            dfm = QFontMetrics(self._desc_lbl.font())
+            text_w = max(text_w, min(360, _text_advance(dfm, self._desc_preview)))
+        return text_w + self._controls_width() + 10
+
+    def fit_text_and_height(self, viewport_w: int) -> int:
+        # Account for QListWidget spacing (4px) + ::item padding (2px)
+        row_w = max(120, viewport_w - 6)
+        label_avail_w = max(60, row_w - self._controls_width())
+        fm = self._label_font_metrics()
+        raw_title = self._task.get("title", "")
+        display_title = _wrap_long_tokens(raw_title, fm, label_avail_w)
+        if self._lbl.text() != display_title:
+            self._lbl.setText(display_title)
+        rect = fm.boundingRect(QRect(0, 0, label_avail_w, 10000), Qt.TextWordWrap, display_title)
+        lbl_h = max(self._lbl.heightForWidth(label_avail_w), rect.height(), fm.height())
+        total_text_h = lbl_h
+        if self._desc_lbl is not None and self._desc_preview:
+            self._desc_lbl.ensurePolished()
+            dfm = QFontMetrics(self._desc_lbl.font())
+            display_desc = _wrap_long_tokens(self._desc_preview, dfm, label_avail_w)
+            if self._desc_lbl.text() != display_desc:
+                self._desc_lbl.setText(display_desc)
+            drect = dfm.boundingRect(QRect(0, 0, label_avail_w, 10000), Qt.TextWordWrap, display_desc)
+            desc_h = max(self._desc_lbl.heightForWidth(label_avail_w), drect.height(), dfm.height())
+            total_text_h += 2 + desc_h
+        return max(40, total_text_h + 22)
 
     def _refresh_style(self) -> None:
         done   = self._task.get("done", False)
@@ -2268,62 +2499,112 @@ class TodoItemWidget(QWidget):
         strike = "line-through" if done else "none"
         self._lbl.setStyleSheet(
             f"color:{color}; text-decoration:{strike}; font-size:12px; background: transparent;")
+        if self._desc_lbl is not None:
+            self._desc_lbl.setStyleSheet(
+                f"color:{C_TEXT_DIM}; text-decoration:{strike}; font-size:10px; background: transparent;")
 
     def _on_toggle(self, state: int) -> None:
         self.toggled.emit(self._index, bool(state))
 
-    def _pick_date(self):
-        from PyQt5.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout
-        from PyQt5.QtWidgets import QCalendarWidget
-        dlg = QDialog(self)
-        dlg.setWindowFlags(Qt.FramelessWindowHint | Qt.Popup)
-        dlg.setStyleSheet("""
-            QDialog { background-color: rgba(18,18,30,255); border: 1px solid rgba(255,255,255,30); border-radius: 8px; }
-            QCalendarWidget QWidget { alternate-background-color: rgba(255,255,255,5); background-color: rgba(18,18,30,255); }
-            QCalendarWidget QAbstractItemView:enabled { color: white; background-color: rgba(18,18,30,255); selection-background-color: #9d8df5; selection-color: white; }
-            QCalendarWidget QWidget#qt_calendar_navigationbar { background-color: rgba(30,28,52,255); }
-            QCalendarWidget QToolButton { color: white; background-color: transparent; }
-            QCalendarWidget QToolButton:hover { background-color: rgba(255,255,255,20); }
-            QCalendarWidget QMenu { background-color: #1e1c34; color: white; }
-            QCalendarWidget QSpinBox { background-color: transparent; color: white; selection-background-color: #9d8df5; }
+    def _show_context_menu(self, pos: QPoint) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(f"""
+            QMenu {{
+                background-color: #1a1a2e;
+                border: 1px solid rgba(255,255,255,25);
+                border-radius: 8px;
+                padding: 4px;
+                color: {C_TEXT};
+            }}
+            QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
+            QMenu::item:selected {{ background-color: {C_ACCENT}; color: white; }}
         """)
-        lay = QVBoxLayout(dlg)
-        
-        cal = QCalendarWidget()
-        lay.addWidget(cal)
-        
-        btn_row = QHBoxLayout()
-        clear_btn = QPushButton("Clear Date")
-        clear_btn.setStyleSheet("padding: 6px; border-radius: 4px; background: rgba(200,50,50,150); color: white;")
-        clear_btn.clicked.connect(lambda: dlg.done(2))
-        btn_row.addWidget(clear_btn)
-        
-        ok_btn = QPushButton("Set Date")
-        ok_btn.setStyleSheet(f"padding: 6px; border-radius: 4px; background: rgba(157,141,245,200); color: white;")
-        ok_btn.clicked.connect(dlg.accept)
-        btn_row.addWidget(ok_btn)
-        
-        lay.addLayout(btn_row)
-        
-        res = dlg.exec_()
-        if res == QDialog.Accepted:
-            date_str = cal.selectedDate().toString("yyyy-MM-dd")
+        edit_act  = menu.addAction("✏️  Edit Task")
+        date_act  = menu.addAction("🗓️  Set / Clear Due Date")
+        menu.addSeparator()
+        up_act    = menu.addAction("⬆️  Move Up")
+        down_act  = menu.addAction("⬇️  Move Down")
+
+        move_map = {}
+        curr_nid = self._task.get("note_id")
+        other_groups = [(nid, name) for nid, name in self._groups if nid != curr_nid]
+        if other_groups:
+            grp_menu = menu.addMenu("📁  Move to Group")
+            grp_menu.setStyleSheet(menu.styleSheet())
+            for nid, name in other_groups:
+                act = grp_menu.addAction(name)
+                move_map[act] = nid
+
+        menu.addSeparator()
+        del_act = menu.addAction("🗑️  Delete Task")
+
+        chosen = menu.exec_(self.mapToGlobal(pos))
+        if chosen == edit_act:
+            self.edit_requested.emit(self._index)
+        elif chosen == date_act:
+            self._pick_date()
+        elif chosen == up_act:
+            self.move_requested.emit(self._index, -1)
+        elif chosen == down_act:
+            self.move_requested.emit(self._index, 1)
+        elif chosen in move_map:
+            self.move_group_requested.emit(self._index, move_map[chosen])
+        elif chosen == del_act:
+            self.del_requested.emit(self._index)
+
+    def _pick_date(self):
+        action, date_str = pick_date_dialog(self, self._task.get("due_date"))
+        if action == "set" and date_str:
             self.date_changed.emit(self._index, date_str)
-        elif res == 2:
+        elif action == "clear":
             self.date_changed.emit(self._index, "")
 
 
 class TodoWidget(FloatingWidget):
     WIDGET_TYPE = "todo"
+    _BASE_WIDTH = 360
+    _MAX_WIDTH  = 580
 
     def __init__(self, widget_id: str, data_ref: dict, x: int = 200, y: int = 200):
+        self._desired_width = self._BASE_WIDTH
+        self._last_synced_vp_w = -1
+        self._syncing_geometry = False
+        self._filter_mode = "all"
         super().__init__("📝  To-Do", widget_id, data_ref, x, y)
-        self.setMinimumWidth(360)
-        self.setMaximumWidth(460)
+        self.setMinimumWidth(self._BASE_WIDTH)
+        self.setMaximumWidth(self._MAX_WIDTH)
         self._build_todo_ui()
+
+    def sizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        if getattr(self, "_minimized", False):
+            return sh
+        w = max(self._BASE_WIDTH, min(self._MAX_WIDTH, getattr(self, "_desired_width", self._BASE_WIDTH)))
+        return QSize(w, sh.height())
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not getattr(self, "_minimized", False) and hasattr(self, "_list"):
+            QTimer.singleShot(0, self._sync_item_heights_to_viewport)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if (
+            not getattr(self, "_minimized", False)
+            and hasattr(self, "_list")
+            and event.size().width() != event.oldSize().width()
+        ):
+            self._sync_item_heights_to_viewport()
+
+    def _apply_minimized_state(self) -> None:
+        super()._apply_minimized_state()
+        if not getattr(self, "_minimized", False) and hasattr(self, "_list"):
+            self.setMinimumHeight(0)
+            self._sync_todo_geometry()
 
     def _build_todo_ui(self) -> None:
         from PyQt5.QtWidgets import QScrollArea, QButtonGroup
+        self._content_layout.setContentsMargins(0, 0, 0, 6)
         self._content_layout.setSpacing(0)
         self._note_dict: dict = {}
         self._current_note_id = None   # tracks which group is selected
@@ -2332,13 +2613,14 @@ class TodoWidget(FloatingWidget):
         # ── Input row ────────────────────────────────────────────────────────────
         input_container = QWidget()
         input_container.setObjectName("TodoInputRow")
+        input_container.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         input_container.setStyleSheet(
-            "QWidget#TodoInputRow { background: rgba(14,14,24,220); "
-            "border-bottom: 1px solid rgba(255,255,255,10); "
+            "QWidget#TodoInputRow { background: transparent; border: none; "
+            "border-bottom: 1px solid rgba(255,255,255,12); "
             "padding: 0px; }"
         )
         input_row = QHBoxLayout(input_container)
-        input_row.setContentsMargins(10, 8, 10, 8)
+        input_row.setContentsMargins(12, 10, 12, 8)
         input_row.setSpacing(8)
 
         self._input = QLineEdit()
@@ -2356,7 +2638,7 @@ class TodoWidget(FloatingWidget):
         add_btn.setToolTip("Add task to selected group")
         add_btn.setStyleSheet(
             f"QPushButton {{ background: {C_ACCENT}; border: none; border-radius: 9px; "
-            f"color: white; font-size: 16px; font-weight: 700; }}"
+            f"color: white; font-size: 18px; font-weight: 700; padding: 0px; }}"
             f"QPushButton:hover {{ background: rgba(157,141,245,230); }}"
             f"QPushButton:pressed {{ background: rgba(157,141,245,255); }}"
         )
@@ -2372,11 +2654,11 @@ class TodoWidget(FloatingWidget):
         selector_container.setFixedHeight(44)
         selector_container.setStyleSheet(
             "QWidget#GroupSelectorBar { "
-            "background: rgba(10,10,18,220); "
-            "border-bottom: 1px solid rgba(255,255,255,10); }"
+            "background: transparent; border: none; "
+            "border-bottom: 1px solid rgba(255,255,255,12); }"
         )
         selector_outer = QHBoxLayout(selector_container)
-        selector_outer.setContentsMargins(6, 0, 8, 0)
+        selector_outer.setContentsMargins(8, 0, 10, 0)
         selector_outer.setSpacing(6)
 
         # Scrollable pills area
@@ -2386,6 +2668,8 @@ class TodoWidget(FloatingWidget):
         self._pills_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._pills_scroll.setWidgetResizable(True)
         self._pills_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._pills_scroll.viewport().setAutoFillBackground(False)
+        self._pills_scroll.viewport().setStyleSheet("background: transparent;")
 
         self._pills_widget = QWidget()
         self._pills_widget.setStyleSheet("background: transparent;")
@@ -2407,18 +2691,30 @@ class TodoWidget(FloatingWidget):
         self._pill_group = QButtonGroup()
         self._pill_group.setExclusive(True)
 
+        self._filter_btn = QPushButton("All ▾")
+        self._filter_btn.setFixedHeight(28)
+        self._filter_btn.setToolTip("Filter tasks or clear completed")
+        self._filter_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,15); "
+            f"color: {C_TEXT_DIM}; font-size: 11px; font-weight: 600; border-radius: 6px; padding: 0px 8px; }}"
+            f"QPushButton:hover {{ background: rgba(157,141,245,35); border-color: {C_ACCENT}; color: white; }}"
+            f"QPushButton:pressed {{ background: rgba(157,141,245,70); }}"
+        )
+        self._filter_btn.clicked.connect(self._on_filter_menu)
+
         self._manage_groups_btn = QPushButton("⚙")
         self._manage_groups_btn.setFixedSize(28, 28)
         self._manage_groups_btn.setToolTip("Manage visible groups")
         self._manage_groups_btn.setStyleSheet(
             f"QPushButton {{ background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,15); "
-            f"color: {C_TEXT_DIM}; font-size: 13px; border-radius: 6px; }}"
+            f"color: {C_TEXT_DIM}; font-size: 13px; border-radius: 6px; padding: 0px; }}"
             f"QPushButton:hover {{ background: rgba(157,141,245,35); border-color: {C_ACCENT}; color: white; }}"
             f"QPushButton:pressed {{ background: rgba(157,141,245,70); }}"
         )
         self._manage_groups_btn.clicked.connect(self._on_manage_groups)
 
         selector_outer.addWidget(self._pills_scroll, 1)
+        selector_outer.addWidget(self._filter_btn)
         selector_outer.addWidget(self._manage_groups_btn)
 
         self.add_to_content(selector_container)
@@ -2429,32 +2725,51 @@ class TodoWidget(FloatingWidget):
         self._list.setMinimumHeight(180)
         self._list.setMaximumHeight(380)
         self._list.setUniformItemSizes(False)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._list.setStyleSheet(
             "QListWidget { background: transparent; border: none; "
-            "border-radius: 0; padding: 6px 4px; }"
+            "border-radius: 0; padding: 6px 8px; }"
             "QListWidget::item { border-radius: 8px; padding: 1px; }"
             "QListWidget::item:selected { background: transparent; }"
             "QListWidget::item:hover { background: transparent; }"
         )
+        self._list.viewport().setAutoFillBackground(False)
+        self._list.viewport().setStyleSheet("background: transparent;")
         self.add_to_content(self._list)
 
         self._refresh_tabs()
 
     def _rebuild_pills(self) -> None:
         """Clear and recreate the pill buttons for the current group list."""
-        from PyQt5.QtWidgets import QButtonGroup
-        # Remove old buttons
-        for btn in self._pill_group.buttons():
-            self._pill_group.removeButton(btn)
-            btn.setParent(None)
-            btn.deleteLater()
-        # Clear layout
         while self._pills_layout.count():
             item = self._pills_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w = item.widget()
+            if w is not None:
+                if self._pill_group.id(w) != -1 or w in self._pill_group.buttons():
+                    self._pill_group.removeButton(w)
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        for btn in list(self._pill_group.buttons()):
+            self._pill_group.removeButton(btn)
+            btn.hide()
+            btn.setParent(None)
+            btn.deleteLater()
 
-        todos = self._data_ref.get("todos", [])
+        with DATA_LOCK:
+            todos = list(self._data_ref.get("todos", []))
+
+        def _pill_label(base: str, nid) -> str:
+            grp = [t for t in todos if t.get("note_id") == nid and not t.get("deleted", False)]
+            total = len(grp)
+            if total == 0:
+                return base
+            active = sum(1 for t in grp if not t.get("done", False))
+            if active == 0:
+                return f"{base} (✓)"
+            if active < total:
+                return f"{base} ({active}/{total})"
+            return f"{base} ({active})"
 
         def _pill_ss(selected: bool, color: str) -> str:
             if selected:
@@ -2474,9 +2789,8 @@ class TodoWidget(FloatingWidget):
                 f"QPushButton:pressed {{ background: rgba(157,141,245,70); }}"
             )
 
-        # Global pill with count
-        global_count = sum(1 for t in todos if t.get("note_id") is None and not t.get("deleted", False) and not t.get("done", False))
-        global_label = f"Global ({global_count})" if global_count > 0 else "Global"
+        # Global pill with count / progress
+        global_label = _pill_label("Global", None)
         global_pill = QPushButton(global_label)
         global_pill.setCheckable(True)
         global_pill.setFixedHeight(25)
@@ -2498,8 +2812,7 @@ class TodoWidget(FloatingWidget):
             title = n_data.get("title") or "Untitled"
             color = n_data.get("color") or C_ACCENT
             is_sel = (nid == self._current_note_id)
-            g_count = sum(1 for t in todos if t.get("note_id") == nid and not t.get("deleted", False) and not t.get("done", False))
-            lbl_text = f"{title} ({g_count})" if g_count > 0 else title
+            lbl_text = _pill_label(title, nid)
             pill = QPushButton(lbl_text)
             pill.setCheckable(True)
             pill.setFixedHeight(25)
@@ -2801,72 +3114,278 @@ class TodoWidget(FloatingWidget):
                     groups.append((n.get("id"), n.get("title", "Untitled Group")))
         return groups
 
+    def _get_item_rows(self) -> list:
+        rows = []
+        for idx in range(self._list.count()):
+            item = self._list.item(idx)
+            w = self._list.itemWidget(item)
+            if isinstance(w, TodoItemWidget):
+                rows.append((item, w))
+        return rows
+
+    def _max_allowed_width(self) -> int:
+        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            return min(self._MAX_WIDTH, max(self._BASE_WIDTH, avail.width() - 40))
+        return self._MAX_WIDTH
+
+    def _apply_row_sizes(self, rows: list, vp_w: int) -> bool:
+        spacing = self._list.spacing()
+        item_w = max(1, vp_w - spacing * 2 - 2)
+        total_h = 0
+        changed = False
+        for item, row in rows:
+            row_h = row.fit_text_and_height(vp_w)
+            new_hint = QSize(item_w, row_h)
+            if item.sizeHint() != new_hint:
+                item.setSizeHint(new_hint)
+                changed = True
+            total_h += row_h + spacing * 2
+        list_h = max(180, min(380, total_h + 16)) if rows else 180
+        if list_h != self._list.height():
+            self._list.setFixedHeight(list_h)
+            changed = True
+        return changed
+
+    def _sync_todo_geometry(self) -> None:
+        if self._syncing_geometry:
+            return
+        self._syncing_geometry = True
+        try:
+            rows = self._get_item_rows()
+            max_w = self._max_allowed_width()
+            needed_w = self._BASE_WIDTH
+            for _item, row in rows:
+                needed_w = max(needed_w, row.ideal_row_width() + 44)
+
+            target_w = max(self._BASE_WIDTH, min(max_w, needed_w))
+            self._desired_width = target_w
+            self.setMinimumWidth(self._BASE_WIDTH)
+            self.setMaximumWidth(max_w)
+
+            if (
+                self.isVisible()
+                and not getattr(self, "_minimized", False)
+                and self.width() == target_w
+                and self._list.viewport().width() > 60
+            ):
+                vp_w = self._list.viewport().width()
+            else:
+                vp_w = max(200, target_w - 44)
+
+            self._apply_row_sizes(rows, vp_w)
+            self._list.doItemsLayout()
+            self._last_synced_vp_w = -1
+
+            if not getattr(self, "_minimized", False):
+                self.setMinimumHeight(0)
+                screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+                if screen is not None:
+                    geom = screen.availableGeometry()
+                    if self.x() + target_w > geom.right() + 1:
+                        new_x = max(geom.left(), geom.right() + 1 - target_w)
+                        if new_x != self.x():
+                            self.move(new_x, self.y())
+                            if self.isVisible():
+                                self._save_position()
+                for w in (self._list, self._content_widget, self._card):
+                    w.updateGeometry()
+                    if w.layout():
+                        w.layout().invalidate()
+                        w.layout().activate()
+                if self.layout():
+                    self.layout().invalidate()
+                    self.layout().activate()
+                target_h = self.sizeHint().height()
+                self.resize(target_w, target_h)
+                if self.isVisible():
+                    QTimer.singleShot(0, self._sync_item_heights_to_viewport)
+        finally:
+            self._syncing_geometry = False
+
+    def _sync_item_heights_to_viewport(self) -> None:
+        try:
+            if self._syncing_geometry or getattr(self, "_minimized", False) or not self.isVisible():
+                return
+            vp_w = self._list.viewport().width()
+            if vp_w <= 60 or vp_w == self._last_synced_vp_w:
+                return
+            self._syncing_geometry = True
+            try:
+                self._last_synced_vp_w = vp_w
+                rows = self._get_item_rows()
+                if not rows:
+                    return
+                if self._apply_row_sizes(rows, vp_w):
+                    self._list.doItemsLayout()
+                    for w in (self._list, self._content_widget, self._card):
+                        w.updateGeometry()
+                        if w.layout():
+                            w.layout().invalidate()
+                            w.layout().activate()
+                    if self.layout():
+                        self.layout().invalidate()
+                        self.layout().activate()
+                    self.resize(self._desired_width, max(self.minimumHeight(), self.sizeHint().height()))
+            finally:
+                self._syncing_geometry = False
+        except RuntimeError:
+            pass
+
+    def _on_filter_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(self._menu_ss())
+        opts = [
+            ("all",    "All Tasks",       "All ▾"),
+            ("active", "Active Only",     "Active ▾"),
+            ("due",    "Due / Scheduled", "Due ▾"),
+        ]
+        act_map = {}
+        for mode, label, _btn_lbl in opts:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self._filter_mode == mode)
+            act_map[act] = (mode, _btn_lbl)
+
+        with DATA_LOCK:
+            done_count = sum(
+                1 for t in self._data_ref.get("todos", [])
+                if t.get("note_id") == self._current_note_id
+                and not t.get("deleted", False)
+                and t.get("done", False)
+            )
+        menu.addSeparator()
+        clear_done_act = menu.addAction(f"🧹  Clear Completed ({done_count})")
+        clear_done_act.setEnabled(done_count > 0)
+
+        chosen = menu.exec_(self._filter_btn.mapToGlobal(self._filter_btn.rect().bottomLeft()))
+        if chosen in act_map:
+            self._filter_mode, btn_lbl = act_map[chosen]
+            self._filter_btn.setText(btn_lbl)
+            self._refresh_list()
+        elif chosen == clear_done_act:
+            self._clear_completed()
+
+    def _clear_completed(self) -> None:
+        curr_note_id = self._current_note_id
+        now_ts = time.time()
+        changed = False
+        with DATA_LOCK:
+            for t in self._data_ref.setdefault("todos", []):
+                if (
+                    t.get("note_id") == curr_note_id
+                    and not t.get("deleted", False)
+                    and t.get("done", False)
+                ):
+                    t["deleted"] = True
+                    t["updated_at"] = now_ts
+                    changed = True
+        if changed:
+            save_data(self._data_ref)
+            self.local_data_changed.emit()
+            self._refresh_tabs(target_note_id=curr_note_id)
+
+    def focus_group(self, note_id) -> None:
+        if note_id == "":
+            note_id = None
+        self._refresh_tabs(target_note_id=note_id if note_id in self._group_order else None)
+
     def _refresh_list(self) -> None:
         self._list.clear()
-        todos = self._data_ref.setdefault("todos", [])
-        curr_note_id = self._current_note_id
+        with DATA_LOCK:
+            todos = self._data_ref.setdefault("todos", [])
+            curr_note_id = self._current_note_id
+            group_tasks = [
+                t for t in todos
+                if t.get("note_id") == curr_note_id and not t.get("deleted", False)
+            ]
 
-        filtered = [t for t in todos if t.get("note_id") == curr_note_id and not t.get("deleted", False)]
+        if self._filter_mode == "active":
+            filtered = [t for t in group_tasks if not t.get("done", False)]
+        elif self._filter_mode == "due":
+            filtered = [t for t in group_tasks if bool(t.get("due_date"))]
+        else:
+            filtered = list(group_tasks)
+
         filtered.sort(key=lambda t: t.get("done", False))
 
         if not filtered:
             g_name = "Global"
             if curr_note_id:
                 g_name = self._note_dict.get(curr_note_id, {}).get("title", "this group")
+            if group_tasks and self._filter_mode != "all":
+                msg = f"No {self._filter_mode} tasks in {g_name}"
+            else:
+                msg = f"No tasks in {g_name} yet\nType above and press ＋ or Enter to add one"
             item = QListWidgetItem(self._list)
-            empty_lbl = QLabel(f"No tasks in {g_name} yet\nType above and press ＋ or Enter to add one")
+            empty_lbl = QLabel(msg)
+            empty_lbl.setWordWrap(True)
             empty_lbl.setAlignment(Qt.AlignCenter)
             empty_lbl.setStyleSheet(f"color: {C_TEXT_DIM}; font-size: 11px; padding: 32px 12px; background: transparent;")
-            from PyQt5.QtCore import QSize
-            item.setSizeHint(QSize(200, 90))
+            item.setSizeHint(QSize(280, 100))
             self._list.addItem(item)
             self._list.setItemWidget(item, empty_lbl)
+            self._sync_todo_geometry()
             return
 
+        groups = self._get_groups_list()
         for task in filtered:
             task_uuid = task.get("uuid")
             i = next((idx for idx, t in enumerate(todos) if t.get("uuid") == task_uuid), -1)
             if i == -1:
                 i = todos.index(task)
             item = QListWidgetItem(self._list)
-            row  = TodoItemWidget(i, task)
+            row  = TodoItemWidget(i, task, groups=groups)
             row.toggled.connect(self._on_toggle)
             row.edit_requested.connect(self._on_edit)
             row.del_requested.connect(self._on_delete)
             row.date_changed.connect(self._on_date_changed)
-            hint = row.sizeHint()
-            from PyQt5.QtCore import QSize
-            item.setSizeHint(QSize(hint.width(), max(hint.height(), 40)))
+            row.move_requested.connect(self._on_move_task)
+            row.move_group_requested.connect(self._on_move_task_to_group)
+            item.setSizeHint(QSize(200, 40))
             self._list.addItem(item)
             self._list.setItemWidget(item, row)
+
+        self._sync_todo_geometry()
 
     def _add_task(self) -> None:
         title = self._input.text().strip()
         if not title:
             return
         curr_note_id = self._current_note_id
-        self._data_ref.setdefault("todos", []).append({
-            "title":       title,
-            "description": "",
-            "done":        False,
-            "uuid":        str(_uuid_mod.uuid4()),
-            "updated_at":  time.time(),
-            "note_id":     curr_note_id
-        })
+        with DATA_LOCK:
+            self._data_ref.setdefault("todos", []).append({
+                "title":       title,
+                "description": "",
+                "done":        False,
+                "uuid":        str(_uuid_mod.uuid4()),
+                "updated_at":  time.time(),
+                "note_id":     curr_note_id
+            })
         self._input.clear()
         save_data(self._data_ref)
         self.local_data_changed.emit()
         self._refresh_tabs(target_note_id=curr_note_id)
 
     def _on_toggle(self, index: int, done: bool) -> None:
-        self._data_ref["todos"][index]["done"]       = done
-        self._data_ref["todos"][index]["updated_at"] = time.time()
+        with DATA_LOCK:
+            todos = self._data_ref.get("todos", [])
+            if not (0 <= index < len(todos)):
+                return
+            todos[index]["done"]       = done
+            todos[index]["updated_at"] = time.time()
         save_data(self._data_ref)
         self.local_data_changed.emit()
+        self._rebuild_pills()
         self._refresh_list()
 
     def _on_edit(self, index: int) -> None:
-        task = self._data_ref["todos"][index]
+        with DATA_LOCK:
+            todos = self._data_ref.get("todos", [])
+            if not (0 <= index < len(todos)):
+                return
+            task = todos[index]
         dlg  = EditTaskDialog(
             task.get("title", ""),
             task.get("description", ""),
@@ -2877,32 +3396,77 @@ class TodoWidget(FloatingWidget):
         if dlg.exec_() == QDialog.Accepted:
             title, desc, new_note_id = dlg.get_values()
             if title:
-                task["title"]       = title
-                task["description"] = desc
-                task["note_id"]     = new_note_id
-                task["updated_at"]  = time.time()
+                with DATA_LOCK:
+                    task["title"]       = title
+                    task["description"] = desc
+                    task["note_id"]     = new_note_id
+                    task["updated_at"]  = time.time()
                 save_data(self._data_ref)
                 self.local_data_changed.emit()
                 self._refresh_tabs(target_note_id=new_note_id)
 
     def _on_delete(self, index: int) -> None:
         curr_note_id = self._current_note_id
-        self._data_ref["todos"][index]["deleted"] = True
-        self._data_ref["todos"][index]["updated_at"] = time.time()
+        with DATA_LOCK:
+            todos = self._data_ref.get("todos", [])
+            if not (0 <= index < len(todos)):
+                return
+            todos[index]["deleted"] = True
+            todos[index]["updated_at"] = time.time()
         save_data(self._data_ref)
         self.local_data_changed.emit()
         self._refresh_tabs(target_note_id=curr_note_id)
 
     def _on_date_changed(self, index: int, date_str: str) -> None:
-        if 0 <= index < len(self._data_ref.get("todos", [])):
+        with DATA_LOCK:
+            todos = self._data_ref.get("todos", [])
+            if not (0 <= index < len(todos)):
+                return
             if date_str:
-                self._data_ref["todos"][index]["due_date"] = date_str
+                todos[index]["due_date"] = date_str
             else:
-                self._data_ref["todos"][index].pop("due_date", None)
-            self._data_ref["todos"][index]["updated_at"] = time.time()
-            save_data(self._data_ref)
-            self.local_data_changed.emit()
-            self._refresh_list()
+                todos[index].pop("due_date", None)
+            todos[index]["updated_at"] = time.time()
+        save_data(self._data_ref)
+        self.local_data_changed.emit()
+        self._refresh_list()
+
+    def _on_move_task(self, index: int, delta: int) -> None:
+        with DATA_LOCK:
+            todos = self._data_ref.get("todos", [])
+            if not (0 <= index < len(todos)):
+                return
+            curr = todos[index]
+            curr_nid = curr.get("note_id")
+            curr_done = bool(curr.get("done", False))
+            same_bucket_indices = [
+                idx for idx, t in enumerate(todos)
+                if t.get("note_id") == curr_nid
+                and not t.get("deleted", False)
+                and bool(t.get("done", False)) == curr_done
+            ]
+            if index not in same_bucket_indices:
+                return
+            pos = same_bucket_indices.index(index)
+            new_pos = pos + delta
+            if not (0 <= new_pos < len(same_bucket_indices)):
+                return
+            swap_idx = same_bucket_indices[new_pos]
+            todos[index], todos[swap_idx] = todos[swap_idx], todos[index]
+        save_data(self._data_ref)
+        self.local_data_changed.emit()
+        self._refresh_list()
+
+    def _on_move_task_to_group(self, index: int, target_nid) -> None:
+        with DATA_LOCK:
+            todos = self._data_ref.get("todos", [])
+            if not (0 <= index < len(todos)):
+                return
+            todos[index]["note_id"] = target_nid
+            todos[index]["updated_at"] = time.time()
+        save_data(self._data_ref)
+        self.local_data_changed.emit()
+        self._refresh_tabs(target_note_id=target_nid)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3040,18 +3604,12 @@ class ClipboardWidget(FloatingWidget):
         self._build_clipboard_ui()
 
     def _load_history(self) -> list[dict]:
-        if CLIPBOARD_HISTORY_FILE.exists():
-            try:
-                with open(CLIPBOARD_HISTORY_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return []
+        data = load_json_safe(CLIPBOARD_HISTORY_FILE, default=[])
+        return data if isinstance(data, list) else []
 
     def _save_history(self, history: list[dict]) -> None:
         try:
-            with open(CLIPBOARD_HISTORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(history, f, indent=2, ensure_ascii=False)
+            atomic_write_json(CLIPBOARD_HISTORY_FILE, history, indent=2)
         except Exception as e:
             print(f"[ClipboardWidget] Save failed: {e}")
 
@@ -3202,16 +3760,15 @@ class ClipboardWidget(FloatingWidget):
 POMODORO_FILE = get_data_dir() / "pomodoro.json"
 
 def _load_pomodoro_sessions() -> int:
+    data = load_json_safe(POMODORO_FILE, default={})
     try:
-        with open(POMODORO_FILE, "r", encoding="utf-8") as f:
-            return int(json.load(f).get("sessions", 0))
+        return int(data.get("sessions", 0)) if isinstance(data, dict) else 0
     except Exception:
         return 0
 
 def _save_pomodoro_sessions(n: int) -> None:
     try:
-        with open(POMODORO_FILE, "w", encoding="utf-8") as f:
-            json.dump({"sessions": n}, f)
+        atomic_write_json(POMODORO_FILE, {"sessions": n}, indent=2)
     except Exception as e:
         print(f"[PomodoroWidget] Save failed: {e}")
 
@@ -3377,28 +3934,33 @@ class PomodoroWidget(FloatingWidget):
         self._progress.setValue(pct)
 
         if self._state == "WORK":
-            self._state_lbl.setText("WORK SESSION")
-            self._state_lbl.setStyleSheet(
-                f"font-size:12px;font-weight:700;letter-spacing:2px;color:{C_ACCENT};"
-            )
-            self._time_lbl.setObjectName("TimerDisplay")
+            if self._state_lbl.text() != "WORK SESSION":
+                self._state_lbl.setText("WORK SESSION")
+                self._state_lbl.setStyleSheet(
+                    f"font-size:12px;font-weight:700;letter-spacing:2px;color:{C_ACCENT};"
+                )
         else:
-            self._state_lbl.setText("☕  BREAK")
-            self._state_lbl.setStyleSheet(
-                f"font-size:12px;font-weight:700;letter-spacing:2px;color:{C_ACCENT2};"
-            )
+            if self._state_lbl.text() != "☕  BREAK":
+                self._state_lbl.setText("☕  BREAK")
+                self._state_lbl.setStyleSheet(
+                    f"font-size:12px;font-weight:700;letter-spacing:2px;color:{C_ACCENT2};"
+                )
+        if self._time_lbl.objectName() != "TimerDisplay":
             self._time_lbl.setObjectName("TimerDisplay")
-
-        self._time_lbl.style().unpolish(self._time_lbl)
-        self._time_lbl.style().polish(self._time_lbl)
+            self._time_lbl.style().unpolish(self._time_lbl)
+            self._time_lbl.style().polish(self._time_lbl)
         self._session_lbl.setText(f"Sessions completed: {self._sessions}")
 
-    def _on_close(self) -> None:
+    def closeEvent(self, event) -> None:
         global _pomodoro_running
-        self._tick_timer.stop()
+        if hasattr(self, "_tick_timer"):
+            self._tick_timer.stop()
         self._running = False
         _pomodoro_running = False
-        super()._on_close()
+        super().closeEvent(event)
+
+    def _on_close(self) -> None:
+        self.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3667,10 +4229,13 @@ class InterruptionRadarWidget(FloatingWidget):
             self._whitelist.remove(kw)
             self._refresh_wl_list()
 
-    def _on_close(self) -> None:
+    def closeEvent(self, event) -> None:
         self._stop_monitor.set()
         self._restore_wallpaper()
-        super()._on_close()
+        super().closeEvent(event)
+
+    def _on_close(self) -> None:
+        self.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3893,14 +4458,19 @@ class KeystrokeWidget(FloatingWidget):
 
         self._fog_lbl.setVisible(self._fog_ticks >= threshold_ticks)
 
-    def _on_close(self) -> None:
-        self._update_timer.stop()
+    def closeEvent(self, event) -> None:
+        if hasattr(self, "_update_timer"):
+            self._update_timer.stop()
         if self._listener is not None:
             try:
                 self._listener.stop()
             except Exception:
                 pass
-        super()._on_close()
+            self._listener = None
+        super().closeEvent(event)
+
+    def _on_close(self) -> None:
+        self.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4122,15 +4692,20 @@ class TopographyWidget(FloatingWidget):
             self._log_list.addItem(entry)
         self._refresh_stats()
 
-    def _on_close(self) -> None:
-        self._refresh_timer.stop()
+    def closeEvent(self, event) -> None:
+        if hasattr(self, "_refresh_timer"):
+            self._refresh_timer.stop()
         if self._observer is not None:
             try:
                 self._observer.stop()
                 self._observer.join(timeout=2)
             except Exception:
                 pass
-        super()._on_close()
+            self._observer = None
+        super().closeEvent(event)
+
+    def _on_close(self) -> None:
+        self.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4343,6 +4918,10 @@ class SmartNotesFloatingWidget(FloatingWidget):
     def reload_notes(self) -> None:
         if _HAS_SMARTNOTES and hasattr(self, "_notes_panel"):
             self._notes_panel.reload_notes()
+
+    def open_note(self, note_id: str) -> None:
+        if _HAS_SMARTNOTES and hasattr(self, "_notes_panel") and note_id:
+            self._notes_panel.open_note_by_id(note_id)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4904,21 +5483,25 @@ class CalendarWidget(FloatingWidget):
         self.setFixedWidth(380)
 
     def _load_events(self) -> dict:
-        try:
-            if self._data_file.exists():
-                with open(self._data_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
-        except Exception:
-            pass
-        return {}
+        data = load_json_safe(self._data_file, default={})
+        return data if isinstance(data, dict) else {}
 
     def _save_events(self) -> None:
         try:
-            with open(self._data_file, "w", encoding="utf-8") as f:
-                json.dump(self._events, f, indent=2)
+            atomic_write_json(self._data_file, self._events, indent=2)
             self.local_data_changed.emit()
         except Exception as e:
             print(f"[Calendar] Save failed: {e}")
+
+    def focus_date(self, date_str: str) -> None:
+        try:
+            dt = datetime.strptime(date_str[:10], "%Y-%m-%d")
+            self.display_year = dt.year
+            self.display_month = dt.month
+            self._update_calendar()
+            QTimer.singleShot(50, lambda d=date_str[:10]: self._on_day_click(d))
+        except Exception:
+            pass
 
     def _build_ui(self) -> None:
         super()._build_ui()
@@ -5141,25 +5724,37 @@ class CalendarWidget(FloatingWidget):
         s_lay.setSpacing(8)
         
         has_items = False
-        notes_file = get_data_dir() / "notes.json"
-        if notes_file.exists():
-            try:
-                with open(notes_file, "r", encoding="utf-8") as f:
-                    for n in json.load(f):
-                        if n.get("due_date") == date_str:
-                            has_items = True
-                            lbl = QLabel(f"📝  {n.get('title', 'Untitled Note')}")
-                            lbl.setStyleSheet(f"background: rgba(157,141,245,40); border: 1px solid {C_ACCENT}; border-radius: 8px; padding: 8px 12px; font-weight: 700; color: white;")
-                            s_lay.addWidget(lbl)
-            except Exception:
-                pass
-            
-        for t in self._data_ref.get("todos", []):
-            if t.get("due_date") == date_str:
+        for n in load_notes_file():
+            if not n.get("deleted", False) and n.get("due_date") == date_str:
                 has_items = True
-                lbl = QLabel(f"✅  {t.get('title', 'Untitled Task')}")
-                lbl.setStyleSheet(f"background: rgba(93,214,181,40); border: 1px solid {C_ACCENT2}; border-radius: 8px; padding: 8px 12px; font-weight: 700; color: white;")
-                s_lay.addWidget(lbl)
+                nid = n.get("id", "")
+                btn = QPushButton(f"📝  {n.get('title') or 'Untitled Note'}")
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setStyleSheet(
+                    f"QPushButton {{ text-align: left; background: rgba(157,141,245,40); "
+                    f"border: 1px solid {C_ACCENT}; border-radius: 8px; padding: 8px 12px; "
+                    f"font-weight: 700; color: white; }}"
+                    f"QPushButton:hover {{ background: rgba(157,141,245,80); }}"
+                )
+                btn.clicked.connect(lambda _=False, _nid=nid: (dlg.done(2), self.request_focus_item.emit("note", _nid)))
+                s_lay.addWidget(btn)
+
+        with DATA_LOCK:
+            todos_snap = list(self._data_ref.get("todos", []))
+        for t in todos_snap:
+            if not t.get("deleted", False) and t.get("due_date") == date_str:
+                has_items = True
+                t_nid = t.get("note_id") or ""
+                btn = QPushButton(f"✅  {t.get('title', 'Untitled Task')}")
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setStyleSheet(
+                    f"QPushButton {{ text-align: left; background: rgba(93,214,181,40); "
+                    f"border: 1px solid {C_ACCENT2}; border-radius: 8px; padding: 8px 12px; "
+                    f"font-weight: 700; color: white; }}"
+                    f"QPushButton:hover {{ background: rgba(93,214,181,80); }}"
+                )
+                btn.clicked.connect(lambda _=False, _nid=t_nid: (dlg.done(2), self.request_focus_item.emit("task", _nid)))
+                s_lay.addWidget(btn)
                 
         if has_items:
             sep = QFrame()
@@ -5219,51 +5814,258 @@ class CalendarWidget(FloatingWidget):
                 self._save_events()
                 self._update_calendar()
 
-class LocationDialog(QDialog):
-    def __init__(self, current_city: str, parent=None):
+class PrayerSettingsDialog(QDialog):
+    """Unified settings dialog for Prayer Location, Background Alerts, Notifications & Takbir Audio."""
+
+    def __init__(self, settings: dict, parent=None):
         super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.city = current_city
+        self._orig = dict(settings) if isinstance(settings, dict) else {}
+        self._custom_path = str(self._orig.get("custom_adhan_path") or "")
+        self._previewing = False
+        self._preview_poll = QTimer(self)
+        self._preview_poll.setInterval(250)
+        self._preview_poll.timeout.connect(self._sync_preview_btn)
         self._build_ui()
 
-    def _build_ui(self):
+    def _build_ui(self) -> None:
+        self.setFixedWidth(400)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        
+
         card = QFrame()
         card.setObjectName("DialogCard")
+        card.setStyleSheet(
+            f"QFrame#DialogCard {{ background-color: #141422; "
+            f"border: 1px solid rgba(157, 141, 245, 95); border-radius: 14px; }}"
+        )
         c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(20, 20, 20, 20)
-        c_lay.setSpacing(12)
-        
-        lbl = QLabel("Location Settings")
-        lbl.setStyleSheet(f"font-size:16px; font-weight:bold; color:{C_TEXT};")
+        c_lay.setContentsMargins(18, 16, 18, 16)
+        c_lay.setSpacing(10)
+
+        lbl = QLabel("🕌  Prayer & Adhan Settings")
+        lbl.setStyleSheet(f"font-size:15px; font-weight:800; color:{C_TEXT}; background:transparent;")
         c_lay.addWidget(lbl)
-        
-        sub = QLabel("Enter City (e.g., 'London, UK' or 'New York, USA')")
-        sub.setStyleSheet(f"font-size:12px; color:{C_TEXT_DIM};")
-        c_lay.addWidget(sub)
-        
-        self.input_field = QLineEdit(self.city)
+
+        # Location
+        loc_lbl = QLabel("City & Country (e.g., 'London, UK' or 'Mecca, Saudi Arabia')")
+        loc_lbl.setStyleSheet(f"font-size:11px; color:{C_TEXT_DIM}; background:transparent;")
+        c_lay.addWidget(loc_lbl)
+
+        self.input_field = QLineEdit(str(self._orig.get("city", "London, UK")))
         self.input_field.setPlaceholderText("City, Country")
-        self.input_field.setStyleSheet(f"background:rgba(255,255,255,10); color:{C_TEXT}; padding:8px; border-radius:4px;")
+        self.input_field.setStyleSheet(
+            f"background:rgba(255,255,255,10); color:{C_TEXT}; padding:7px 10px; "
+            f"border:1px solid rgba(255,255,255,18); border-radius:7px;"
+        )
         c_lay.addWidget(self.input_field)
-        
+
+        # Background & Notifications section
+        bg_box = QFrame()
+        bg_box.setStyleSheet("QFrame { background: rgba(255,255,255,6); border-radius: 9px; border: 1px solid rgba(255,255,255,12); }")
+        bg_lay = QVBoxLayout(bg_box)
+        bg_lay.setContentsMargins(12, 10, 12, 10)
+        bg_lay.setSpacing(6)
+
+        self.always_on_chk = QCheckBox("Run in background even when widget is closed")
+        self.always_on_chk.setChecked(bool(self._orig.get("always_on", False)))
+        self.always_on_chk.setStyleSheet(f"color:{C_TEXT}; font-size:12px; font-weight:700; background:transparent;")
+        bg_lay.addWidget(self.always_on_chk)
+
+        self.sys_notify_chk = QCheckBox("Send Windows system tray notifications")
+        self.sys_notify_chk.setChecked(bool(self._orig.get("notify_system", True)))
+        self.sys_notify_chk.setStyleSheet(f"color:{C_TEXT}; font-size:11px; background:transparent;")
+        bg_lay.addWidget(self.sys_notify_chk)
+
+        self.toast_notify_chk = QCheckBox("Show floating on-screen prayer toast")
+        self.toast_notify_chk.setChecked(bool(self._orig.get("notify_toast", True)))
+        self.toast_notify_chk.setStyleSheet(f"color:{C_TEXT}; font-size:11px; background:transparent;")
+        bg_lay.addWidget(self.toast_notify_chk)
+
+        rem_row = QHBoxLayout()
+        rem_lbl = QLabel("Advance reminder:")
+        rem_lbl.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:11px; background:transparent; border:none;")
+        self.reminder_combo = QComboBox()
+        for mins, txt in [(0, "Off"), (5, "5 min before"), (10, "10 min before"), (15, "15 min before"), (30, "30 min before")]:
+            self.reminder_combo.addItem(txt, mins)
+        cur_rem = int(self._orig.get("reminder_mins", 5))
+        idx = self.reminder_combo.findData(cur_rem)
+        self.reminder_combo.setCurrentIndex(idx if idx >= 0 else 1)
+        self.reminder_combo.setStyleSheet(
+            f"QComboBox {{ background: rgba(255,255,255,10); color:{C_TEXT}; border:1px solid rgba(255,255,255,18); border-radius:6px; padding:4px 8px; font-size:11px; }}"
+            f"QComboBox QAbstractItemView {{ background: #1a1a2e; color:{C_TEXT}; selection-background-color:{C_ACCENT}; }}"
+        )
+        rem_row.addWidget(rem_lbl)
+        rem_row.addWidget(self.reminder_combo, 1)
+        bg_lay.addLayout(rem_row)
+
+        self.rem_chime_chk = QCheckBox("Play gentle chime on advance reminder")
+        self.rem_chime_chk.setChecked(bool(self._orig.get("notify_reminder_sound", False)))
+        self.rem_chime_chk.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:11px; background:transparent;")
+        bg_lay.addWidget(self.rem_chime_chk)
+
+        c_lay.addWidget(bg_box)
+
+        # Takbir / Adhan Audio section
+        snd_box = QFrame()
+        snd_box.setStyleSheet("QFrame { background: rgba(255,255,255,6); border-radius: 9px; border: 1px solid rgba(255,255,255,12); }")
+        snd_lay = QVBoxLayout(snd_box)
+        snd_lay.setContentsMargins(12, 10, 12, 10)
+        snd_lay.setSpacing(7)
+
+        self.play_takbir_chk = QCheckBox("Play Takbir / Adhan sound at exact prayer time")
+        self.play_takbir_chk.setChecked(bool(self._orig.get("play_takbir", True)))
+        self.play_takbir_chk.setStyleSheet(f"color:{C_TEXT}; font-size:12px; font-weight:700; background:transparent;")
+        snd_lay.addWidget(self.play_takbir_chk)
+
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
+        self._sound_lbl = QLabel()
+        self._sound_lbl.setStyleSheet(f"color:{C_ACCENT2}; font-size:11px; background:rgba(0,0,0,50); border-radius:5px; padding:4px 8px;")
+        self._refresh_sound_label()
+        path_row.addWidget(self._sound_lbl, 1)
+
+        browse_btn = QPushButton("Browse…")
+        browse_btn.setStyleSheet(f"background:rgba(255,255,255,12); color:{C_TEXT}; border:1px solid rgba(255,255,255,20); border-radius:6px; padding:4px 8px; font-size:11px;")
+        browse_btn.clicked.connect(self._browse_sound)
+        path_row.addWidget(browse_btn)
+
+        default_btn = QPushButton("Default")
+        default_btn.setStyleSheet(f"background:rgba(255,255,255,8); color:{C_TEXT_DIM}; border:1px solid rgba(255,255,255,15); border-radius:6px; padding:4px 8px; font-size:11px;")
+        default_btn.clicked.connect(self._reset_sound)
+        path_row.addWidget(default_btn)
+
+        self._test_btn = QPushButton("▶ Test")
+        self._test_btn.setStyleSheet(f"background:rgba(93,214,181,40); color:{C_ACCENT2}; border:1px solid rgba(93,214,181,90); border-radius:6px; padding:4px 9px; font-size:11px; font-weight:700;")
+        self._test_btn.clicked.connect(self._toggle_test_sound)
+        path_row.addWidget(self._test_btn)
+        snd_lay.addLayout(path_row)
+
+        vol_row = QHBoxLayout()
+        vol_txt = QLabel("Volume:")
+        vol_txt.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:11px; background:transparent; border:none;")
+        self.volume_slider = QSlider(Qt.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(max(0, min(100, int(self._orig.get("volume", 85)))))
+        self._vol_val_lbl = QLabel(f"{self.volume_slider.value()}%")
+        self._vol_val_lbl.setFixedWidth(34)
+        self._vol_val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._vol_val_lbl.setStyleSheet(f"color:{C_TEXT}; font-size:11px; font-weight:700; background:transparent; border:none;")
+        self.volume_slider.valueChanged.connect(lambda v: self._vol_val_lbl.setText(f"{v}%"))
+        vol_row.addWidget(vol_txt)
+        vol_row.addWidget(self.volume_slider, 1)
+        vol_row.addWidget(self._vol_val_lbl)
+        snd_lay.addLayout(vol_row)
+
+        p_lbl = QLabel("Prayers enabled for alerts & Takbir:")
+        p_lbl.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:10px; background:transparent; border:none;")
+        snd_lay.addWidget(p_lbl)
+        p_row = QHBoxLayout()
+        p_row.setSpacing(4)
+        enabled_map = self._orig.get("enabled_prayers") or {}
+        self.prayer_checks: dict[str, QCheckBox] = {}
+        for pname in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
+            cb = QCheckBox(pname)
+            cb.setChecked(bool(enabled_map.get(pname, True)))
+            cb.setStyleSheet(f"color:{C_TEXT}; font-size:10px; background:transparent;")
+            self.prayer_checks[pname] = cb
+            p_row.addWidget(cb)
+        snd_lay.addLayout(p_row)
+
+        c_lay.addWidget(snd_box)
+
         btn_row = QHBoxLayout()
         btn_row.addStretch()
-        
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
-        
-        save_btn = QPushButton("Save")
-        save_btn.setStyleSheet(f"background:{C_ACCENT}; color:white;")
+        save_btn = QPushButton("Save Settings")
+        save_btn.setStyleSheet(f"background:{C_ACCENT}; color:white; font-weight:700; padding:6px 14px; border-radius:7px;")
         save_btn.clicked.connect(self.accept)
-        
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
         c_lay.addLayout(btn_row)
-        
+
         lay.addWidget(card)
+
+    def _refresh_sound_label(self) -> None:
+        if self._custom_path and Path(self._custom_path).exists():
+            self._sound_lbl.setText(f"🎵 {Path(self._custom_path).name}")
+            self._sound_lbl.setToolTip(self._custom_path)
+        else:
+            self._custom_path = ""
+            self._sound_lbl.setText("🕌 Built-in Takbir Chime")
+            self._sound_lbl.setToolTip("Offline Hijaz Takbir chime (takbir.wav)")
+
+    def _browse_sound(self) -> None:
+        fpath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Takbir / Adhan Audio File",
+            str(Path.home()),
+            "Audio Files (*.mp3 *.wav *.m4a *.aac *.wma *.mid);;All Files (*.*)",
+        )
+        if fpath:
+            self._custom_path = fpath
+            self._refresh_sound_label()
+
+    def _reset_sound(self) -> None:
+        self._custom_path = ""
+        self._refresh_sound_label()
+
+    def _sync_preview_btn(self) -> None:
+        if not is_adhan_playing():
+            self._previewing = False
+            self._preview_poll.stop()
+            self._test_btn.setText("▶ Test")
+
+    def _toggle_test_sound(self) -> None:
+        if is_adhan_playing() or self._previewing:
+            stop_adhan()
+            self._previewing = False
+            self._preview_poll.stop()
+            self._test_btn.setText("▶ Test")
+            return
+        snd_path = (
+            Path(self._custom_path)
+            if self._custom_path and Path(self._custom_path).exists()
+            else get_takbir_wav_path(get_data_dir(), get_asset_path("takbir.wav"))
+        )
+        self._previewing = True
+        self._test_btn.setText("⏹ Stop")
+        play_adhan(snd_path, volume=self.volume_slider.value())
+        self._preview_poll.start()
+
+    def _stop_preview(self) -> None:
+        if self._previewing:
+            stop_adhan()
+            self._previewing = False
+        self._preview_poll.stop()
+
+    def accept(self) -> None:
+        self._stop_preview()
+        super().accept()
+
+    def reject(self) -> None:
+        self._stop_preview()
+        super().reject()
+
+    def get_updated_settings(self) -> dict:
+        out = dict(self._orig)
+        city = self.input_field.text().strip()
+        if city:
+            out["city"] = city
+        out["always_on"] = self.always_on_chk.isChecked()
+        out["notify_system"] = self.sys_notify_chk.isChecked()
+        out["notify_toast"] = self.toast_notify_chk.isChecked()
+        out["reminder_mins"] = int(self.reminder_combo.currentData() or 0)
+        out["notify_reminder_sound"] = self.rem_chime_chk.isChecked()
+        out["play_takbir"] = self.play_takbir_chk.isChecked()
+        out["custom_adhan_path"] = self._custom_path
+        out["volume"] = int(self.volume_slider.value())
+        out["enabled_prayers"] = {p: cb.isChecked() for p, cb in self.prayer_checks.items()}
+        return out
+
+
+LocationDialog = PrayerSettingsDialog
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Alarm/Timer Toast Notification
@@ -5378,8 +6180,8 @@ class AlarmToast(QWidget):
 class PrayerToast(QWidget):
     """
     A frameless, always-on-top overlay that appears in the bottom-right corner
-    of the primary screen when a prayer time arrives.  Auto-dismisses after
-    ~7 s with a soft fade-out.  No sound, no flashy animation.
+    of the primary screen when a prayer time or reminder arrives.
+    Supports interactive Stop control when Takbir / Adhan is playing.
     """
 
     # How long (ms) the toast stays fully visible before fading
@@ -5391,37 +6193,56 @@ class PrayerToast(QWidget):
     # Right / bottom margin from screen edge (px)
     _MARGIN      = 24
 
-    def __init__(self, prayer_name: str, prayer_time: str):
-        super().__init__(
-            None,
-            Qt.FramelessWindowHint
-            | Qt.Tool
-            | Qt.WindowStaysOnTopHint
-            | Qt.WindowDoesNotAcceptFocus
-        )
+    def __init__(
+        self,
+        prayer_name: str,
+        prayer_time: str,
+        *,
+        header_text: str = "Prayer Time",
+        is_adhan: bool = False,
+        on_stop_sound=None,
+    ):
+        flags = Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint
+        if not callable(on_stop_sound):
+            flags |= Qt.WindowDoesNotAcceptFocus
+        super().__init__(None, flags)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setWindowOpacity(1.0)
 
-        self._build_ui(prayer_name, prayer_time)
+        self._on_stop_sound = on_stop_sound
+        self._is_adhan = bool(is_adhan)
+        self._adhan_lbl: QLabel | None = None
+        self._stop_btn: QPushButton | None = None
+
+        self._build_ui(prayer_name, prayer_time, header_text, self._is_adhan, on_stop_sound)
         self._position_on_screen()
         self.show()
-        # Force the window to sit above ALL other windows (including other
-        # always-on-top windows) using the Win32 API directly.
         self._force_topmost()
 
-        # After _VISIBLE_MS, start fading out
+        # After _VISIBLE_MS (or after audio finishes for Adhan), start fading out
         self._fade_timer = QTimer(self)
         self._fade_timer.setSingleShot(False)
         self._fade_timer.timeout.connect(self._fade_step)
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.timeout.connect(self._start_fade)
+
         self._opacity = 1.0
         self._fade_steps_total = self._FADE_MS // self._FADE_STEP
         self._fade_step_count  = 0
 
-        QTimer.singleShot(self._VISIBLE_MS, self._start_fade)
+        self._hold_timer.start(180000 if self._is_adhan else self._VISIBLE_MS)
 
-    def _build_ui(self, prayer_name: str, prayer_time: str) -> None:
+    def _build_ui(
+        self,
+        prayer_name: str,
+        prayer_time: str,
+        header_text: str,
+        is_adhan: bool,
+        on_stop_sound,
+    ) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
 
@@ -5431,28 +6252,28 @@ class PrayerToast(QWidget):
             "QFrame#PrayerToastCard {"
             "  background: qlineargradient("
             "    x1:0, y1:0, x2:1, y2:1,"
-            "    stop:0 rgba(28, 26, 52, 230),"
-            "    stop:1 rgba(20, 20, 38, 225)"
+            "    stop:0 rgba(28, 26, 52, 235),"
+            "    stop:1 rgba(20, 20, 38, 230)"
             "  );"
-            "  border: 1px solid rgba(157, 141, 245, 100);"
+            "  border: 1px solid rgba(157, 141, 245, 115);"
             "  border-radius: 14px;"
             "}"
         )
 
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(6)
 
         # Icon + header row
         h_row = QHBoxLayout()
-        h_row.setSpacing(10)
+        h_row.setSpacing(8)
 
         icon_lbl = QLabel("🕌")
-        icon_lbl.setStyleSheet("font-size: 22px; background: transparent; border: none;")
+        icon_lbl.setStyleSheet("font-size: 20px; background: transparent; border: none;")
 
-        title_lbl = QLabel("Prayer Time")
+        title_lbl = QLabel(header_text.upper())
         title_lbl.setStyleSheet(
-            f"font-size: 11px; font-weight: 700; letter-spacing: 2px;"
+            f"font-size: 10px; font-weight: 700; letter-spacing: 1.5px;"
             f" color: {C_TEXT_DIM}; background: transparent; border: none;"
         )
 
@@ -5477,8 +6298,45 @@ class PrayerToast(QWidget):
         )
         lay.addWidget(time_lbl)
 
+        if is_adhan:
+            self._adhan_lbl = QLabel("🔊  Playing Takbir / Adhan")
+            self._adhan_lbl.setStyleSheet(
+                f"font-size: 11px; font-weight: 700; color: {C_ACCENT2};"
+                f" background: transparent; border: none;"
+            )
+            lay.addWidget(self._adhan_lbl)
+
+        if callable(on_stop_sound):
+            self._stop_btn = QPushButton("🔇  Stop Adhan")
+            self._stop_btn.setCursor(Qt.PointingHandCursor)
+            self._stop_btn.setStyleSheet(
+                "QPushButton { background: rgba(235, 75, 75, 190); border: 1px solid rgba(255, 130, 130, 120); "
+                "border-radius: 7px; color: white; font-size: 11px; font-weight: 700; padding: 6px 10px; margin-top: 4px; }"
+                "QPushButton:hover { background: rgba(235, 75, 75, 235); }"
+            )
+            self._stop_btn.clicked.connect(self._on_stop_clicked)
+            lay.addWidget(self._stop_btn)
+
         outer.addWidget(card)
-        self.setFixedWidth(240)
+        self.setFixedWidth(256 if callable(on_stop_sound) else 240)
+
+    def _on_stop_clicked(self) -> None:
+        if callable(self._on_stop_sound):
+            try:
+                self._on_stop_sound()
+            except Exception:
+                pass
+        self._fade_timer.stop()
+        self._hold_timer.stop()
+        self.close()
+
+    def notify_audio_finished(self) -> None:
+        if self._adhan_lbl is not None:
+            self._adhan_lbl.setText("🕌  Prayer time")
+        if self._stop_btn is not None:
+            self._stop_btn.hide()
+        self._hold_timer.stop()
+        self._hold_timer.start(2500)
 
     def _position_on_screen(self) -> None:
         screen = QApplication.primaryScreen()
@@ -5560,6 +6418,9 @@ class HijriEventsDialog(QDialog):
         threading.Thread(target=self._fetch, daemon=True).start()
         
     def _fetch(self):
+        if not _HAS_REQUESTS:
+            self._queue.put(("err", "'requests' package is not installed"))
+            return
         import urllib.parse
         now = datetime.now()
         encoded_city = urllib.parse.quote(self._city)
@@ -5601,180 +6462,282 @@ class HijriEventsDialog(QDialog):
             else:
                 self.status.setText(f"Error: {data}")
 
-class PrayerTimesWidget(FloatingWidget):
-    WIDGET_TYPE = "prayer"
+class _AudioFinishedBridge(QObject):
+    """Marshals background audio completion back to the Qt GUI thread."""
+    finished = pyqtSignal()
 
-    def __init__(self, widget_id: str, data_ref: dict, x: int = 200, y: int = 200):
+
+class PrayerService(QObject):
+    """
+    Shared manager for Prayer Times fetching, countdown tracking, background alerts
+    even when PrayerTimesWidget is closed, Windows tray notifications, and Takbir audio.
+    """
+
+    PRAYER_NAMES = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"]
+    _shared_instance: PrayerService | None = None
+
+    state_changed       = pyqtSignal()
+    settings_changed    = pyqtSignal()
+    adhan_state_changed = pyqtSignal(bool)
+
+    @classmethod
+    def get_shared(cls) -> PrayerService:
+        if cls._shared_instance is None:
+            cls._shared_instance = cls()
+        return cls._shared_instance
+
+    @classmethod
+    def reset_shared(cls) -> None:
+        if cls._shared_instance is not None:
+            cls._shared_instance.stop()
+            cls._shared_instance = None
+
+    @staticmethod
+    def default_settings() -> dict:
+        return {
+            "city": "London, UK",
+            "always_on": False,
+            "play_takbir": True,
+            "custom_adhan_path": "",
+            "volume": 85,
+            "reminder_mins": 5,
+            "notify_system": True,
+            "notify_toast": True,
+            "notify_reminder_sound": False,
+            "enabled_prayers": {p: True for p in PrayerService.PRAYER_NAMES},
+        }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self._data_file = get_data_dir() / "prayer_settings.json"
         self._settings = self._load_settings()
-        
-        self.prayer_times = {}
-        self.current_prayer = None
-        self.next_prayer = None
-        self.last_fetch_date = None
 
-        # Toast tracking — stores the name of the prayer whose toast was last shown
-        # so we don't re-show it every second once diff<=0.
-        self._toast_shown_for: str | None = None
-        self._reminder_shown_for: str | None = None
+        self.prayer_times: dict[str, str] = {}
+        self.hijri_date: str = ""
+        self.current_prayer: str | None = None
+        self.next_prayer: tuple[str, datetime] | None = None
+        self.last_fetch_date = None
+        self.status_text: str = "Fetching times..."
+
+        self._open_widgets = 0
+        self._arrival_sent: set[tuple[str, str]] = set()
+        self._reminder_sent: set[tuple[str, str]] = set()
         self._active_toast: PrayerToast | None = None
-        
-        self.prayer_names = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"]
-        self._prayer_cards = {}
-        
-        super().__init__("🕌  Prayer Times", widget_id, data_ref, x, y)
-        self.setFixedWidth(340)
-        
-        # Thread-safe queue for results from background fetch thread
+        self._tray_notify_fn = None
         self._fetch_queue: queue.Queue = queue.Queue()
-        
-        if self._settings.get("city"):
-            self._fetch_times()
-            
-        self._update_timer = QTimer(self)
-        self._update_timer.setTimerType(Qt.PreciseTimer)  # fires reliably even when app is not focused
-        self._update_timer.timeout.connect(self._tick)
-        self._update_timer.start(1000)
+
+        self._audio_bridge = _AudioFinishedBridge(self)
+        self._audio_bridge.finished.connect(self._on_audio_finished)
+
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.timeout.connect(self._tick)
+
+        self._sync_timer_state()
+
+    def set_notifier(self, fn) -> None:
+        self._tray_notify_fn = fn
+
+    @property
+    def is_always_on(self) -> bool:
+        return bool(self._settings.get("always_on", False))
+
+    @property
+    def is_play_takbir(self) -> bool:
+        return bool(self._settings.get("play_takbir", True))
+
+    def _normalize_settings(self, raw) -> dict:
+        merged = self.default_settings()
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k == "enabled_prayers" and isinstance(v, dict):
+                    ep = dict(merged["enabled_prayers"])
+                    for pname in self.PRAYER_NAMES:
+                        if pname in v:
+                            ep[pname] = bool(v[pname])
+                    merged["enabled_prayers"] = ep
+                elif v is not None:
+                    merged[k] = v
+        if not str(merged.get("city", "")).strip():
+            merged["city"] = "London, UK"
+        try:
+            merged["volume"] = max(0, min(100, int(merged.get("volume", 85))))
+        except (TypeError, ValueError):
+            merged["volume"] = 85
+        try:
+            merged["reminder_mins"] = max(0, min(60, int(merged.get("reminder_mins", 5))))
+        except (TypeError, ValueError):
+            merged["reminder_mins"] = 5
+        return merged
 
     def _load_settings(self) -> dict:
-        try:
-            if self._data_file.exists():
-                with open(self._data_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
-        except Exception:
-            pass
-        return {"city": "London, UK"}
+        raw = load_json_safe(self._data_file, default=None)
+        return self._normalize_settings(raw)
 
     def _save_settings(self) -> None:
         try:
-            with open(self._data_file, "w", encoding="utf-8") as f:
-                json.dump(self._settings, f, indent=2)
+            atomic_write_json(self._data_file, self._settings, indent=2)
         except Exception as e:
             print(f"[Prayer] Save failed: {e}")
 
-    def _build_ui(self) -> None:
-        super()._build_ui()
-        self._content_layout.setContentsMargins(12, 12, 12, 12)
-        self._content_layout.setSpacing(10)
-        
-        v_title = QVBoxLayout()
-        v_title.setSpacing(2)
-        self._city_lbl = QLabel(self._settings.get("city", "City not set"))
-        self._city_lbl.setStyleSheet(f"font-size:14px; font-weight:bold; color:{C_TEXT};")
-        self._hijri_lbl = QLabel("")
-        self._hijri_lbl.setStyleSheet(f"font-size:12px; color:{C_TEXT_DIM};")
-        v_title.addWidget(self._city_lbl)
-        v_title.addWidget(self._hijri_lbl)
-        
-        h_row = QHBoxLayout()
-        h_row.addLayout(v_title, 1)
-        
-        settings_btn = QPushButton("⚙")
-        settings_btn.setFixedSize(28, 28)
-        settings_btn.setToolTip("Location Settings")
-        settings_btn.setStyleSheet(
-            f"QPushButton {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);"
-            f" border-radius: 7px; font-size: 14px; color: {C_TEXT}; padding: 0; }}"
-            f"QPushButton:hover {{ background: rgba(157,141,245,160); border-color: {C_ACCENT}; }}"
-        )
-        settings_btn.clicked.connect(self._open_settings)
-        
-        refresh_btn = QPushButton("⟳")
-        refresh_btn.setFixedSize(28, 28)
-        refresh_btn.setToolTip("Refresh prayer times")
-        refresh_btn.setStyleSheet(
-            f"QPushButton {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);"
-            f" border-radius: 7px; font-size: 16px; color: {C_TEXT}; padding: 0; }}"
-            f"QPushButton:hover {{ background: rgba(93,214,181,160); border-color: {C_ACCENT2}; }}"
-        )
-        refresh_btn.clicked.connect(self._fetch_times)
-        
-        h_row.addWidget(settings_btn)
-        h_row.addWidget(refresh_btn)
-        self._content_layout.addLayout(h_row)
-        
-        self._countdown_lbl = QLabel("Fetching times...")
-        self._countdown_lbl.setAlignment(Qt.AlignCenter)
-        self._countdown_lbl.setStyleSheet(
-            f"font-family: 'Consolas', monospace; font-size:12px; font-weight:700; "
-            f"color:{C_ACCENT2}; background: rgba(93,214,181,18); "
-            f"border: 1px solid rgba(93,214,181,40); border-radius: 7px; padding: 5px 10px;"
-        )
-        self._content_layout.addWidget(self._countdown_lbl)
-        
-        for prayer in self.prayer_names:
-            card = QFrame()
-            card.setStyleSheet("QFrame{background:rgba(255,255,255,8); border-radius:8px;}")
-            c_lay = QHBoxLayout(card)
-            c_lay.setContentsMargins(16, 12, 16, 12)
-            
-            n_lbl = QLabel(prayer)
-            n_lbl.setStyleSheet("font-size:14px; background:transparent; border:none;")
-            
-            t_lbl = QLabel("--:--")
-            t_lbl.setStyleSheet("font-size:14px; font-weight:bold; background:transparent; border:none;")
-            
-            c_lay.addWidget(n_lbl)
-            c_lay.addStretch()
-            c_lay.addWidget(t_lbl)
-            
-            self._content_layout.addWidget(card)
-            self._prayer_cards[prayer] = {"card": card, "name": n_lbl, "time": t_lbl}
-            
-    def _open_settings(self):
-        dlg = LocationDialog(self._settings.get("city", ""), self)
-        
-        if dlg.exec_():
-            new_city = dlg.input_field.text().strip()
-            if new_city:
-                self._settings["city"] = new_city
-                self._city_lbl.setText(new_city)
-                self._save_settings()
-                self._fetch_times()
+    def reload_settings(self) -> None:
+        old_city = self._settings.get("city", "")
+        self._settings = self._load_settings()
+        self._sync_timer_state()
+        self.settings_changed.emit()
+        if self._settings.get("city", "") != old_city:
+            self.fetch_times()
+        else:
+            self._calc_next()
+            self.state_changed.emit()
 
-    def _fetch_times(self):
-        city = self._settings.get("city")
+    def update_settings(self, updated: dict, *, refetch_if_needed: bool = True) -> None:
+        old_city = self._settings.get("city", "")
+        self._settings = self._normalize_settings(updated)
+        self._save_settings()
+        self._sync_timer_state()
+        self.settings_changed.emit()
+        if refetch_if_needed and (self._settings.get("city", "") != old_city or not self.prayer_times):
+            self.fetch_times()
+        else:
+            self._calc_next()
+            self.state_changed.emit()
+
+    def set_always_on(self, enabled: bool) -> None:
+        upd = dict(self._settings)
+        upd["always_on"] = bool(enabled)
+        self.update_settings(upd, refetch_if_needed=False)
+
+    def set_play_takbir(self, enabled: bool) -> None:
+        upd = dict(self._settings)
+        upd["play_takbir"] = bool(enabled)
+        if not enabled and is_adhan_playing():
+            self.stop_sound()
+        self.update_settings(upd, refetch_if_needed=False)
+
+    def attach_widget(self) -> None:
+        self._open_widgets += 1
+        self._sync_timer_state()
+        if not self.prayer_times and self._settings.get("city"):
+            self.fetch_times()
+
+    def detach_widget(self) -> None:
+        self._open_widgets = max(0, self._open_widgets - 1)
+        self._sync_timer_state()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self.stop_sound()
+        if self._active_toast is not None:
+            try:
+                self._active_toast.close()
+            except Exception:
+                pass
+            self._active_toast = None
+
+    def _sync_timer_state(self) -> None:
+        should_run = self.is_always_on or self._open_widgets > 0
+        if should_run:
+            if not self._timer.isActive():
+                self._timer.start(1000)
+            if not self.prayer_times and self._settings.get("city"):
+                self.fetch_times()
+        else:
+            if self._timer.isActive():
+                self._timer.stop()
+
+    def resolve_adhan_sound_path(self) -> Path:
+        custom = str(self._settings.get("custom_adhan_path") or "").strip()
+        if custom and Path(custom).exists():
+            return Path(custom)
+        return get_takbir_wav_path(get_data_dir(), get_asset_path("takbir.wav"))
+
+    def start_takbir_sound(self) -> bool:
+        snd_path = self.resolve_adhan_sound_path()
+        vol = int(self._settings.get("volume", 85))
+        started = play_adhan(
+            snd_path,
+            volume=vol,
+            on_finished=lambda: self._audio_bridge.finished.emit(),
+        )
+        if started:
+            self.adhan_state_changed.emit(True)
+            self.state_changed.emit()
+        return started
+
+    def stop_sound(self) -> None:
+        was_playing = is_adhan_playing()
+        stop_adhan()
+        if self._active_toast is not None:
+            try:
+                self._active_toast.notify_audio_finished()
+            except Exception:
+                pass
+        if was_playing:
+            self.adhan_state_changed.emit(False)
+            self.state_changed.emit()
+
+    def test_or_stop_takbir(self) -> None:
+        if is_adhan_playing():
+            self.stop_sound()
+        else:
+            self.start_takbir_sound()
+
+    def _on_audio_finished(self) -> None:
+        if self._active_toast is not None:
+            try:
+                self._active_toast.notify_audio_finished()
+            except RuntimeError:
+                self._active_toast = None
+        self.adhan_state_changed.emit(is_adhan_playing())
+        self.state_changed.emit()
+
+    def fetch_times(self) -> None:
+        city = str(self._settings.get("city") or "").strip()
         if not city:
             return
-            
+
         now = datetime.now()
         y_str = str(now.year)
         m_str = f"{now.month:02d}"
         d_str = f"{now.day:02d}"
-        
         cache_file = get_data_dir() / "prayer_cache.json"
-        
-        def use_cache():
-            try:
-                if cache_file.exists():
-                    with open(cache_file, "r", encoding="utf-8") as f:
-                        cache = json.load(f)
-                    if cache.get("city") == city and cache.get("month") == m_str:
-                        for day_item in cache.get("data", []):
-                            if day_item.get("date", {}).get("gregorian", {}).get("day") == d_str:
-                                t = day_item["timings"]
-                                res = {p: t.get(p) for p in self.prayer_names}
-                                hijri = day_item.get("date", {}).get("hijri", {})
-                                h_date = f"{hijri.get('day', '')} {hijri.get('month', {}).get('en', '')} {hijri.get('year', '')}"
-                                self._fetch_queue.put(("ok", (res, h_date)))
-                                return True
-            except Exception as e:
-                print(f"[Prayer] Cache read error: {e}")
-            return False
-            
-        if use_cache():
-            return
-            
-        if not _HAS_REQUESTS:
-            self._countdown_lbl.setText("\u274c 'requests' not installed")
-            return
-        self._countdown_lbl.setText("Fetching prayer times...")
 
-        def run_fetch():
+        def _try_cache() -> bool:
+            cache = load_json_safe(cache_file, default=None)
+            if not isinstance(cache, dict):
+                return False
+            cache_year = cache.get("year")
+            if (
+                cache.get("city") == city
+                and cache.get("month") == m_str
+                and (cache_year is None or cache_year == y_str)
+            ):
+                for day_item in cache.get("data", []):
+                    if day_item.get("date", {}).get("gregorian", {}).get("day") == d_str:
+                        t = day_item["timings"]
+                        res = {p: t.get(p) for p in self.PRAYER_NAMES}
+                        hijri = day_item.get("date", {}).get("hijri", {})
+                        h_date = f"{hijri.get('day', '')} {hijri.get('month', {}).get('en', '')} {hijri.get('year', '')}".strip()
+                        self._on_fetch_success((res, h_date))
+                        return True
+            return False
+
+        if _try_cache():
+            return
+
+        if not _HAS_REQUESTS:
+            self.status_text = "\u274c 'requests' not installed"
+            self.state_changed.emit()
+            return
+
+        self.status_text = "Fetching prayer times..."
+        self.state_changed.emit()
+
+        def _run_fetch() -> None:
             import urllib.parse
             encoded_city = urllib.parse.quote(city)
-            # Fetch the whole month
-            url = f"http://api.aladhan.com/v1/calendarByAddress?address={encoded_city}"
+            url = f"http://api.aladhan.com/v1/calendarByAddress?address={encoded_city}&year={y_str}&month={now.month}"
             try:
                 resp = _requests.get(url, timeout=10)
                 resp.raise_for_status()
@@ -5782,25 +6745,25 @@ class PrayerTimesWidget(FloatingWidget):
                 if data.get("code") == 200:
                     cache_payload = {
                         "city": city,
+                        "year": y_str,
                         "month": m_str,
-                        "data": data["data"]
+                        "data": data["data"],
                     }
                     try:
-                        with open(cache_file, "w", encoding="utf-8") as f:
-                            json.dump(cache_payload, f, ensure_ascii=False)
+                        atomic_write_json(cache_file, cache_payload, indent=None)
                     except Exception:
                         pass
-                        
+
                     res = None
                     h_date = ""
                     for day_item in data["data"]:
                         if day_item.get("date", {}).get("gregorian", {}).get("day") == d_str:
                             t = day_item["timings"]
-                            res = {p: t.get(p) for p in self.prayer_names}
+                            res = {p: t.get(p) for p in self.PRAYER_NAMES}
                             hijri = day_item.get("date", {}).get("hijri", {})
-                            h_date = f"{hijri.get('day', '')} {hijri.get('month', {}).get('en', '')} {hijri.get('year', '')}"
+                            h_date = f"{hijri.get('day', '')} {hijri.get('month', {}).get('en', '')} {hijri.get('year', '')}".strip()
                             break
-                            
+
                     if res:
                         self._fetch_queue.put(("ok", (res, h_date)))
                     else:
@@ -5813,121 +6776,436 @@ class PrayerTimesWidget(FloatingWidget):
                 print(f"[Prayer] Fetch error: {err}")
                 self._fetch_queue.put(("err", f"\u274c Network error: {err[:30]}"))
 
-        threading.Thread(target=run_fetch, daemon=True).start()
+        threading.Thread(target=_run_fetch, daemon=True).start()
 
-    def _tick(self):
-        """Called every second — drains the fetch queue then updates the countdown."""
+    def _tick(self) -> None:
         while not self._fetch_queue.empty():
             try:
                 kind, payload = self._fetch_queue.get_nowait()
                 if kind == "ok":
                     self._on_fetch_success(payload)
                 else:
-                    self._countdown_lbl.setText(payload)
+                    self.status_text = payload
+                    self.state_changed.emit()
             except queue.Empty:
                 break
-        # Daily re-fetch
+
         if self.last_fetch_date and self.last_fetch_date != datetime.now().date():
-            self._fetch_times()
-        self._update_countdown()
+            self.fetch_times()
 
+        self._check_schedule()
+        self.state_changed.emit()
 
-    def _on_fetch_success(self, payload: tuple):
+    def _on_fetch_success(self, payload: tuple) -> None:
         res, h_date = payload
-        if h_date:
-            self._hijri_lbl.setText(h_date)
-        self.prayer_times = {k: v.split(' ')[0] if v else v for k, v in res.items()}
+        self.hijri_date = h_date or ""
+        self.prayer_times = {k: v.split(" ")[0] if v else v for k, v in res.items()}
         self.last_fetch_date = datetime.now().date()
-        for p, t in self.prayer_times.items():
-            if t:
-                self._prayer_cards[p]["time"].setText(t)
         self._calc_next()
+        self._check_schedule()
+        self.state_changed.emit()
 
-    def _calc_next(self):
+    def _calc_next(self, now: datetime | None = None) -> None:
         if not self.prayer_times:
             return
-            
-        now = datetime.now()
-        
+        now = now or datetime.now()
         self.next_prayer = None
         self.current_prayer = None
-        
+
         pts = []
-        for p in self.prayer_names:
+        for p in self.PRAYER_NAMES:
             t_str = self.prayer_times.get(p)
             if t_str:
-                h, m = map(int, t_str.split(':'))
-                dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
-                pts.append((p, dt))
-                
+                try:
+                    h, m = map(int, t_str.split(":")[:2])
+                    dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                    pts.append((p, dt))
+                except Exception:
+                    pass
+
         pts.sort(key=lambda x: x[1])
-        
         for i, (p, dt) in enumerate(pts):
             if dt > now:
                 self.next_prayer = (p, dt)
-                if i > 0:
-                    self.current_prayer = pts[i-1][0]
-                else:
-                    self.current_prayer = "Isha"
+                self.current_prayer = pts[i - 1][0] if i > 0 else "Isha"
                 break
-                
+
         if not self.next_prayer and pts:
             tomorrow_fajr = pts[0][1] + timedelta(days=1)
             self.next_prayer = (pts[0][0], tomorrow_fajr)
             self.current_prayer = "Isha"
-            
-        for p in self.prayer_names:
-            c = self._prayer_cards[p]
-            if p == self.current_prayer:
-                c["card"].setStyleSheet(f"QFrame{{background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {C_ACCENT}, stop:1 #7c6af7); border: 1px solid rgba(255,255,255,40); border-radius: 9px;}}")
-                c["name"].setStyleSheet(f"font-size:14px; font-weight:800; color:white; background:transparent; border:none;")
-                c["time"].setStyleSheet(f"font-size:14px; font-weight:800; color:white; background:transparent; border:none;")
-            else:
-                c["card"].setStyleSheet("QFrame{background:rgba(255,255,255,6); border: 1px solid rgba(255,255,255,10); border-radius:9px;}")
-                c["name"].setStyleSheet(f"font-size:13px; color:{C_TEXT}; background:transparent; border:none;")
-                c["time"].setStyleSheet(f"font-size:13px; font-weight:600; color:{C_TEXT_DIM}; background:transparent; border:none;")
 
-    def _show_prayer_toast(self, prayer_name: str, prayer_time: str) -> None:
-        """Creates and shows a PrayerToast for the given prayer."""
-        # Close any existing toast before showing a new one
+    def _show_toast(
+        self,
+        prayer_name: str,
+        prayer_time: str,
+        *,
+        header_text: str = "Prayer Time",
+        is_adhan: bool = False,
+        with_stop: bool = False,
+    ) -> None:
         if self._active_toast is not None:
             try:
                 self._active_toast.close()
             except Exception:
                 pass
-        self._active_toast = PrayerToast(prayer_name, prayer_time)
+            self._active_toast = None
+        self._active_toast = PrayerToast(
+            prayer_name,
+            prayer_time,
+            header_text=header_text,
+            is_adhan=is_adhan,
+            on_stop_sound=(self.stop_sound if with_stop else None),
+        )
 
-    def _update_countdown(self):
-        if self.next_prayer:
-            now = datetime.now()
-            nxt_name, nxt_dt = self.next_prayer
+    def _send_system_notification(self, title: str, body: str) -> None:
+        if not self._settings.get("notify_system", True):
+            return
+        if callable(self._tray_notify_fn):
+            try:
+                self._tray_notify_fn(title, body, 9000)
+            except Exception as e:
+                print(f"[Prayer] System notification failed: {e}")
 
-            diff = (nxt_dt - now).total_seconds()
-            if diff <= 0:
-                # A prayer time has just arrived — show toast once per prayer
-                if self._toast_shown_for != nxt_name:
-                    self._toast_shown_for = nxt_name
-                    t_str = self.prayer_times.get(nxt_name, "")
-                    self._show_prayer_toast(nxt_name, t_str)
-                    # Advance to the next prayer only once (not every tick)
-                    self._calc_next()
-                # else: already shown, just wait — do NOT call _calc_next again
+    def _trigger_prayer_arrival(self, prayer_name: str, prayer_time: str) -> None:
+        enabled_map = self._settings.get("enabled_prayers") or {}
+        if not enabled_map.get(prayer_name, True):
+            return
+
+        playing = False
+        if self.is_play_takbir:
+            playing = self.start_takbir_sound()
+
+        if self._settings.get("notify_toast", True):
+            self._show_toast(
+                prayer_name,
+                prayer_time,
+                header_text="Prayer Time • Takbir" if playing else "Prayer Time",
+                is_adhan=playing,
+                with_stop=playing,
+            )
+
+        city = self._settings.get("city", "")
+        msg = f"It is now time for {prayer_name} ({prayer_time})"
+        if city:
+            msg += f" — {city}"
+        self._send_system_notification(f"🕌  {prayer_name} Time", msg)
+
+    def _trigger_prayer_reminder(self, prayer_name: str, prayer_time: str, mins_left: int) -> None:
+        enabled_map = self._settings.get("enabled_prayers") or {}
+        if not enabled_map.get(prayer_name, True):
+            return
+
+        unit = "min" if mins_left == 1 else "mins"
+        if self._settings.get("notify_toast", True):
+            self._show_toast(
+                f"{prayer_name} Reminder",
+                f"{prayer_time} (in {mins_left} {unit})",
+                header_text="Upcoming Prayer",
+                is_adhan=False,
+                with_stop=False,
+            )
+
+        city = self._settings.get("city", "")
+        msg = f"{prayer_name} is at {prayer_time} (in {mins_left} {unit})"
+        if city:
+            msg += f" — {city}"
+        self._send_system_notification(f"🕌  {prayer_name} in {mins_left} {unit}", msg)
+
+        if self._settings.get("notify_reminder_sound", False):
+            play_reminder_chime()
+
+    def _check_schedule(self, now: datetime | None = None) -> None:
+        if not self.next_prayer:
+            return
+        now = now or datetime.now()
+        nxt_name, nxt_dt = self.next_prayer
+        date_key = nxt_dt.strftime("%Y-%m-%d")
+        key = (date_key, nxt_name)
+        diff = (nxt_dt - now).total_seconds()
+
+        if diff <= 0:
+            # Guard against stale post-sleep triggers (>2 minutes late)
+            if diff >= -120 and key not in self._arrival_sent:
+                self._arrival_sent.add(key)
+                t_str = self.prayer_times.get(nxt_name, "")
+                self._calc_next(now=now)
+                self._trigger_prayer_arrival(nxt_name, t_str)
             else:
-                # 5-minute reminder toast
-                if diff <= 300 and self._reminder_shown_for != nxt_name:
-                    self._reminder_shown_for = nxt_name
-                    t_str = self.prayer_times.get(nxt_name, "")
-                    self._show_prayer_toast(f"{nxt_name} Reminder", f"{t_str} (in 5 mins)")
-
-                # Reset toast guard when we move to a future prayer
-                if self._toast_shown_for == nxt_name:
-                    self._toast_shown_for = None
-                if diff > 300 and self._reminder_shown_for == nxt_name:
-                    self._reminder_shown_for = None
-                h, rem = divmod(int(diff), 3600)
+                self._calc_next(now=now)
+            if self.next_prayer:
+                new_name, new_dt = self.next_prayer
+                new_diff = max(0, (new_dt - now).total_seconds())
+                h, rem = divmod(int(new_diff), 3600)
                 m, s = divmod(rem, 60)
-                t_str = f"{h}h {m}m {s}s" if h > 0 else f"{m}m {s}s"
-                self._countdown_lbl.setText(f"Next: {nxt_name} in {t_str}")
+                t_fmt = f"{h}h {m}m {s}s" if h > 0 else f"{m}m {s}s"
+                self.status_text = f"Next: {new_name} in {t_fmt}"
+            return
+
+        rem_mins = int(self._settings.get("reminder_mins", 5))
+        if rem_mins > 0 and diff <= rem_mins * 60 and key not in self._reminder_sent:
+            self._reminder_sent.add(key)
+            t_str = self.prayer_times.get(nxt_name, "")
+            mins_left = max(1, int((diff + 59) // 60))
+            self._trigger_prayer_reminder(nxt_name, t_str, mins_left)
+
+        h, rem = divmod(int(diff), 3600)
+        m, s = divmod(rem, 60)
+        t_fmt = f"{h}h {m}m {s}s" if h > 0 else f"{m}m {s}s"
+        self.status_text = f"Next: {nxt_name} in {t_fmt}"
+
+
+class PrayerTimesWidget(FloatingWidget):
+    WIDGET_TYPE = "prayer"
+
+    def __init__(self, widget_id: str, data_ref: dict, x: int = 200, y: int = 200):
+        self._service = PrayerService.get_shared()
+        self._settings = self._service._settings
+        self.prayer_names = PrayerService.PRAYER_NAMES
+        self._prayer_cards = {}
+
+        super().__init__("🕌  Prayer Times", widget_id, data_ref, x, y)
+        self.setFixedWidth(340)
+
+        self._service.state_changed.connect(self._sync_from_service)
+        self._service.settings_changed.connect(self._sync_from_service)
+        self._service.adhan_state_changed.connect(self._sync_audio_controls)
+        self._service.attach_widget()
+        self._sync_from_service()
+
+    def _load_settings(self) -> dict:
+        return self._service._load_settings()
+
+    def _save_settings(self) -> None:
+        self._service._save_settings()
+
+    @property
+    def prayer_times(self) -> dict:
+        return self._service.prayer_times
+
+    @property
+    def current_prayer(self):
+        return self._service.current_prayer
+
+    @property
+    def next_prayer(self):
+        return self._service.next_prayer
+
+    def _build_ui(self) -> None:
+        super()._build_ui()
+        self._content_layout.setContentsMargins(12, 12, 12, 12)
+        self._content_layout.setSpacing(10)
+
+        v_title = QVBoxLayout()
+        v_title.setSpacing(2)
+        self._city_lbl = QLabel(self._service._settings.get("city", "City not set"))
+        self._city_lbl.setStyleSheet(f"font-size:14px; font-weight:bold; color:{C_TEXT};")
+        self._hijri_lbl = QLabel("")
+        self._hijri_lbl.setStyleSheet(f"font-size:12px; color:{C_TEXT_DIM};")
+        v_title.addWidget(self._city_lbl)
+        v_title.addWidget(self._hijri_lbl)
+
+        h_row = QHBoxLayout()
+        h_row.addLayout(v_title, 1)
+
+        self._hdr_sound_btn = QPushButton("🔊")
+        self._hdr_sound_btn.setFixedSize(28, 28)
+        self._hdr_sound_btn.setToolTip("Test or stop Takbir / Adhan sound")
+        self._hdr_sound_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);"
+            f" border-radius: 7px; font-size: 13px; color: {C_TEXT}; padding: 0; }}"
+            f"QPushButton:hover {{ background: rgba(157,141,245,160); border-color: {C_ACCENT}; }}"
+        )
+        self._hdr_sound_btn.clicked.connect(self._service.test_or_stop_takbir)
+
+        settings_btn = QPushButton("⚙")
+        settings_btn.setFixedSize(28, 28)
+        settings_btn.setToolTip("Prayer, Notifications & Takbir Sound Settings")
+        settings_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);"
+            f" border-radius: 7px; font-size: 14px; color: {C_TEXT}; padding: 0; }}"
+            f"QPushButton:hover {{ background: rgba(157,141,245,160); border-color: {C_ACCENT}; }}"
+        )
+        settings_btn.clicked.connect(self._open_settings)
+
+        refresh_btn = QPushButton("⟳")
+        refresh_btn.setFixedSize(28, 28)
+        refresh_btn.setToolTip("Refresh prayer times")
+        refresh_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);"
+            f" border-radius: 7px; font-size: 16px; color: {C_TEXT}; padding: 0; }}"
+            f"QPushButton:hover {{ background: rgba(93,214,181,160); border-color: {C_ACCENT2}; }}"
+        )
+        refresh_btn.clicked.connect(self._service.fetch_times)
+
+        h_row.addWidget(self._hdr_sound_btn)
+        h_row.addWidget(settings_btn)
+        h_row.addWidget(refresh_btn)
+        self._content_layout.addLayout(h_row)
+
+        self._countdown_lbl = QLabel(self._service.status_text)
+        self._countdown_lbl.setAlignment(Qt.AlignCenter)
+        self._countdown_lbl.setStyleSheet(
+            f"font-family: 'Consolas', monospace; font-size:12px; font-weight:700; "
+            f"color:{C_ACCENT2}; background: rgba(93,214,181,18); "
+            f"border: 1px solid rgba(93,214,181,40); border-radius: 7px; padding: 5px 10px;"
+        )
+        self._content_layout.addWidget(self._countdown_lbl)
+
+        # Inline toggles: Background when closed & Takbir audio
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(6)
+
+        self._always_on_btn = QPushButton()
+        self._always_on_btn.setCheckable(True)
+        self._always_on_btn.setFixedHeight(26)
+        self._always_on_btn.setCursor(Qt.PointingHandCursor)
+        self._always_on_btn.setToolTip(
+            "Keep tracking prayers, sending notifications, and playing Takbir even when this widget is closed"
+        )
+        self._always_on_btn.clicked.connect(lambda checked: self._service.set_always_on(checked))
+
+        self._takbir_btn = QPushButton()
+        self._takbir_btn.setFixedHeight(26)
+        self._takbir_btn.setCursor(Qt.PointingHandCursor)
+        self._takbir_btn.setToolTip("Toggle Takbir sound at prayer times (or stop if currently playing)")
+        self._takbir_btn.clicked.connect(self._on_takbir_pill_clicked)
+
+        ctrl_row.addWidget(self._always_on_btn, 1)
+        ctrl_row.addWidget(self._takbir_btn)
+        self._content_layout.addLayout(ctrl_row)
+
+        for prayer in self.prayer_names:
+            card = QFrame()
+            card.setStyleSheet("QFrame{background:rgba(255,255,255,8); border-radius:8px;}")
+            c_lay = QHBoxLayout(card)
+            c_lay.setContentsMargins(16, 12, 16, 12)
+
+            n_lbl = QLabel(prayer)
+            n_lbl.setStyleSheet("font-size:14px; background:transparent; border:none;")
+
+            t_lbl = QLabel("--:--")
+            t_lbl.setStyleSheet("font-size:14px; font-weight:bold; background:transparent; border:none;")
+
+            c_lay.addWidget(n_lbl)
+            c_lay.addStretch()
+            c_lay.addWidget(t_lbl)
+
+            self._content_layout.addWidget(card)
+            self._prayer_cards[prayer] = {"card": card, "name": n_lbl, "time": t_lbl}
+
+    def _on_takbir_pill_clicked(self) -> None:
+        if is_adhan_playing():
+            self._service.stop_sound()
+        else:
+            self._service.set_play_takbir(not self._service.is_play_takbir)
+
+    def _sync_audio_controls(self, playing: bool | None = None) -> None:
+        if playing is None:
+            playing = is_adhan_playing()
+        if playing:
+            self._hdr_sound_btn.setText("⏹")
+            self._hdr_sound_btn.setStyleSheet(
+                "QPushButton { background: rgba(235, 75, 75, 190); border: 1px solid rgba(255, 130, 130, 150);"
+                " border-radius: 7px; font-size: 12px; color: white; padding: 0; }"
+                "QPushButton:hover { background: rgba(235, 75, 75, 235); }"
+            )
+            self._takbir_btn.setText("⏹ Stop Adhan")
+            self._takbir_btn.setStyleSheet(
+                "QPushButton { background: rgba(235, 75, 75, 200); border: 1px solid rgba(255, 130, 130, 150); "
+                "border-radius: 13px; padding: 0px 10px; font-size: 11px; font-weight: 700; color: white; }"
+                "QPushButton:hover { background: rgba(235, 75, 75, 240); }"
+            )
+            return
+
+        self._hdr_sound_btn.setText("🔊")
+        self._hdr_sound_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);"
+            f" border-radius: 7px; font-size: 13px; color: {C_TEXT}; padding: 0; }}"
+            f"QPushButton:hover {{ background: rgba(157,141,245,160); border-color: {C_ACCENT}; }}"
+        )
+        takbir_on = self._service.is_play_takbir
+        self._takbir_btn.setText("🔊 Takbir: ON" if takbir_on else "🔇 Takbir: OFF")
+        if takbir_on:
+            self._takbir_btn.setStyleSheet(
+                f"QPushButton {{ background: rgba(157,141,245,35); border: 1px solid rgba(157,141,245,100); "
+                f"border-radius: 13px; padding: 0px 10px; font-size: 11px; font-weight: 700; color: {C_ACCENT}; }}"
+                f"QPushButton:hover {{ background: rgba(157,141,245,65); color: white; }}"
+            )
+        else:
+            self._takbir_btn.setStyleSheet(
+                f"QPushButton {{ background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,16); "
+                f"border-radius: 13px; padding: 0px 10px; font-size: 11px; font-weight: 600; color: {C_TEXT_DIM}; }}"
+                f"QPushButton:hover {{ border-color: {C_ACCENT}; color: {C_TEXT}; }}"
+            )
+
+    def _sync_from_service(self) -> None:
+        self._settings = self._service._settings
+        self._city_lbl.setText(self._settings.get("city", "City not set"))
+        self._hijri_lbl.setText(self._service.hijri_date)
+        self._countdown_lbl.setText(self._service.status_text)
+
+        bg_on = self._service.is_always_on
+        self._always_on_btn.blockSignals(True)
+        self._always_on_btn.setChecked(bg_on)
+        self._always_on_btn.blockSignals(False)
+        self._always_on_btn.setText("🔔 Always On: ON" if bg_on else "🔕 Always On: OFF")
+        if bg_on:
+            self._always_on_btn.setStyleSheet(
+                f"QPushButton {{ background: rgba(93,214,181,35); border: 1px solid rgba(93,214,181,120); "
+                f"border-radius: 13px; padding: 0px 10px; font-size: 11px; font-weight: 700; color: {C_ACCENT2}; }}"
+                f"QPushButton:hover {{ background: rgba(93,214,181,60); color: white; }}"
+            )
+        else:
+            self._always_on_btn.setStyleSheet(
+                f"QPushButton {{ background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,16); "
+                f"border-radius: 13px; padding: 0px 10px; font-size: 11px; font-weight: 600; color: {C_TEXT_DIM}; }}"
+                f"QPushButton:hover {{ border-color: {C_ACCENT2}; color: {C_TEXT}; }}"
+            )
+
+        self._sync_audio_controls()
+
+        enabled_map = self._settings.get("enabled_prayers") or {}
+        for p in self.prayer_names:
+            c = self._prayer_cards[p]
+            t_val = self._service.prayer_times.get(p) or "--:--"
+            is_enabled = enabled_map.get(p, True)
+            c["name"].setText(p if is_enabled else f"{p} 🔇")
+            c["time"].setText(t_val)
+            if p == self._service.current_prayer:
+                c["card"].setStyleSheet(
+                    f"QFrame{{background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {C_ACCENT}, stop:1 #7c6af7); "
+                    f"border: 1px solid rgba(255,255,255,40); border-radius: 9px;}}"
+                )
+                c["name"].setStyleSheet("font-size:14px; font-weight:800; color:white; background:transparent; border:none;")
+                c["time"].setStyleSheet("font-size:14px; font-weight:800; color:white; background:transparent; border:none;")
+            else:
+                c["card"].setStyleSheet("QFrame{background:rgba(255,255,255,6); border: 1px solid rgba(255,255,255,10); border-radius:9px;}")
+                col = C_TEXT if is_enabled else C_TEXT_DIM
+                c["name"].setStyleSheet(f"font-size:13px; color:{col}; background:transparent; border:none;")
+                c["time"].setStyleSheet(f"font-size:13px; font-weight:600; color:{C_TEXT_DIM}; background:transparent; border:none;")
+
+    def _open_settings(self) -> None:
+        dlg = PrayerSettingsDialog(self._service._settings, self)
+        if dlg.exec_():
+            updated = dlg.get_updated_settings()
+            self._service.update_settings(updated)
+
+    def _fetch_times(self) -> None:
+        self._service.fetch_times()
+
+    def closeEvent(self, event) -> None:
+        for sig, slot in (
+            (self._service.state_changed, self._sync_from_service),
+            (self._service.settings_changed, self._sync_from_service),
+            (self._service.adhan_state_changed, self._sync_audio_controls),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        self._service.detach_widget()
+        super().closeEvent(event)
 
 
 
@@ -6186,13 +7464,19 @@ class SysMonitorFloatingWidget(FloatingWidget):
 
 class AgendaCard(QFrame):
     clicked = pyqtSignal(str)
-    def __init__(self, wtype: str, parent=None):
+    clicked_item = pyqtSignal(str, str)
+
+    def __init__(self, wtype: str, target_id: str = "", parent=None):
         super().__init__(parent)
         self.wtype = wtype
+        self.target_id = target_id or ""
+        self.setObjectName("AgendaCard")
         self.setCursor(Qt.PointingHandCursor)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.clicked.emit(self.wtype)
+            self.clicked_item.emit(self.wtype, self.target_id)
         super().mousePressEvent(event)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -6216,33 +7500,37 @@ class AgendaWidget(FloatingWidget):
 
     def _build_ui(self) -> None:
         self.setFixedWidth(360)
-        self.setMinimumHeight(400)
+        self.setMinimumHeight(420)
         super()._build_ui()
         
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
-        self._scroll.setStyleSheet("QScrollArea { border: none; background: transparent; } QScrollBar:vertical { width: 4px; background: transparent; } QScrollBar::handle:vertical { background: rgba(255,255,255,40); border-radius: 2px; }")
+        self._scroll.setStyleSheet(
+            "QScrollArea { border: none; background: transparent; } "
+            "QScrollBar:vertical { width: 5px; background: transparent; } "
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,0.22); border-radius: 2px; } "
+            "QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.4); } "
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; } "
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
+        self._scroll.viewport().setStyleSheet("background: transparent;")
         
-        self._scroll_content = QWidget()
-        self._scroll_content.setStyleSheet("background: transparent;")
-        self._s_lay = QVBoxLayout(self._scroll_content)
-        self._s_lay.setContentsMargins(4, 4, 8, 4)
-        self._s_lay.setSpacing(12)
-        
-        self._scroll.setWidget(self._scroll_content)
         self._content_layout.addWidget(self._scroll)
-        
         self._refresh_agenda()
 
     def _refresh_agenda(self):
-        while self._s_lay.count():
-            item = self._s_lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-            elif item.layout():
-                pass
-                
-
+        # 1. Cleanly detach and delete old scroll contents to guarantee NO overlapping/ghosting
+        old_content = self._scroll.takeWidget()
+        if old_content is not None:
+            old_content.hide()
+            old_content.deleteLater()
+            
+        self._scroll_content = QWidget()
+        self._scroll_content.setStyleSheet("background: transparent;")
+        self._s_lay = QVBoxLayout(self._scroll_content)
+        self._s_lay.setContentsMargins(4, 4, 8, 8)
+        self._s_lay.setSpacing(10)
+        self._scroll.setWidget(self._scroll_content)
         
         now = datetime.now()
         today_str = now.strftime("%Y-%m-%d")
@@ -6250,17 +7538,25 @@ class AgendaWidget(FloatingWidget):
         
         # Add dynamic stylish header
         header = QFrame()
-        header.setStyleSheet(f"background: rgba(157,141,245, 60); border-radius: 8px; margin-bottom: 4px;")
+        header.setObjectName("AgendaHeader")
+        header.setStyleSheet(
+            "#AgendaHeader { "
+            "background: rgba(157, 141, 245, 0.18); "
+            "border: 1px solid rgba(157, 141, 245, 0.45); "
+            "border-radius: 10px; "
+            "} "
+            "QLabel { background: transparent; border: none; }"
+        )
         h_lay = QVBoxLayout(header)
         h_lay.setContentsMargins(14, 12, 14, 12)
-        h_lay.setSpacing(0)
+        h_lay.setSpacing(2)
         
         day_lbl = QLabel(now.strftime("%A"))
-        day_lbl.setStyleSheet("font-size: 18px; font-weight: 900; color: white; background: transparent; border: none;")
+        day_lbl.setStyleSheet("font-size: 18px; font-weight: 900; color: #ffffff;")
         h_lay.addWidget(day_lbl)
         
         date_lbl = QLabel(now.strftime("%B %d, %Y"))
-        date_lbl.setStyleSheet(f"font-size: 12px; font-weight: bold; color: {C_ACCENT}; background: transparent; border: none; margin-top: 2px;")
+        date_lbl.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {C_ACCENT};")
         h_lay.addWidget(date_lbl)
         
         self._s_lay.addWidget(header)
@@ -6271,7 +7567,9 @@ class AgendaWidget(FloatingWidget):
         upcoming_items = []
         
         # Gather Tasks
-        for t in self._data_ref.get("todos", []):
+        with DATA_LOCK:
+            todos_snap = list(self._data_ref.get("todos", []))
+        for t in todos_snap:
             if t.get("done", False) or t.get("deleted", False):
                 continue
             d = t.get("due_date")
@@ -6282,7 +7580,13 @@ class AgendaWidget(FloatingWidget):
             if len(desc) > 60:
                 desc = desc[:57] + "..."
             
-            item_ui = {"type": "task", "title": t.get("title", "Task"), "date": d, "text": desc}
+            item_ui = {
+                "type": "task",
+                "title": t.get("title", "Task"),
+                "date": d,
+                "text": desc,
+                "target_id": str(t.get("note_id") or ""),
+            }
             if d < today_str:
                 overdue_items.append(item_ui)
             elif d == today_str:
@@ -6292,7 +7596,7 @@ class AgendaWidget(FloatingWidget):
             else:
                 try:
                     ddate = datetime.strptime(d, "%Y-%m-%d")
-                    if (ddate - now).days < 7:
+                    if 0 <= (ddate - now).days < 7:
                         upcoming_items.append(item_ui)
                 except Exception:
                     pass
@@ -6308,7 +7612,13 @@ class AgendaWidget(FloatingWidget):
             body = n.get("body", "").replace("\n", " ").strip()
             if len(body) > 60:
                 body = body[:57] + "..."
-            item_ui = {"type": "note", "title": n.get("title", "Note"), "date": d, "text": body}
+            item_ui = {
+                "type": "note",
+                "title": n.get("title") or "Untitled Note",
+                "date": d,
+                "text": body,
+                "target_id": str(n.get("id") or ""),
+            }
             if d < today_str:
                 overdue_items.append(item_ui)
             elif d == today_str:
@@ -6318,61 +7628,86 @@ class AgendaWidget(FloatingWidget):
             else:
                 try:
                     ddate = datetime.strptime(d, "%Y-%m-%d")
-                    if (ddate - now).days < 7:
+                    if 0 <= (ddate - now).days < 7:
                         upcoming_items.append(item_ui)
                 except Exception:
                     pass
             
         # Gather Calendar Events
-        cal_file = get_data_dir() / "calendar_events.json"
-        if cal_file.exists():
-            try:
-                with open(cal_file, "r", encoding="utf-8") as f:
-                    cal_data = json.load(f)
-                    for d, text in cal_data.items():
-                        if not text.strip(): continue
-                        item_ui = {"type": "event", "title": "Calendar Event", "date": d, "text": text}
-                        if d < today_str:
-                            pass # don't show overdue events
-                        elif d == today_str:
-                            today_items.append(item_ui)
-                        elif d == tomorrow_str:
-                            tomorrow_items.append(item_ui)
-                        else:
-                            try:
-                                ddate = datetime.strptime(d, "%Y-%m-%d")
-                                if (ddate - now).days < 7:
-                                    upcoming_items.append(item_ui)
-                            except: pass
-            except: pass
+        cal_data = load_json_safe(get_data_dir() / "calendar_events.json", default={})
+        if isinstance(cal_data, dict):
+            for d, text in cal_data.items():
+                if not text or not str(text).strip():
+                    continue
+                clean_text = str(text).replace("\n", " ").strip()
+                if len(clean_text) > 60:
+                    clean_text = clean_text[:57] + "..."
+                item_ui = {
+                    "type": "event",
+                    "title": "Calendar Event",
+                    "date": d,
+                    "text": clean_text,
+                    "target_id": str(d),
+                }
+                if d < today_str:
+                    pass # don't show overdue events
+                elif d == today_str:
+                    today_items.append(item_ui)
+                elif d == tomorrow_str:
+                    tomorrow_items.append(item_ui)
+                else:
+                    try:
+                        ddate = datetime.strptime(d, "%Y-%m-%d")
+                        if 0 <= (ddate - now).days < 7:
+                            upcoming_items.append(item_ui)
+                    except Exception:
+                        pass
             
-        self._add_section("🚨 Overdue", overdue_items, "rgba(235,75,75,40)", C_BTN_DANGER)
-        self._add_section("🎯 Today", today_items, "rgba(157,141,245,40)", C_ACCENT)
-        self._add_section("🌅 Tomorrow", tomorrow_items, "rgba(93,214,181,40)", C_ACCENT2)
-        self._add_section("📅 Next 7 Days", upcoming_items, "rgba(255,255,255,10)", "rgba(255,255,255,30)")
+        self._add_section("🚨 Overdue", overdue_items, "rgba(235, 75, 75, 0.15)", "rgba(235, 75, 75, 0.6)")
+        self._add_section("🎯 Today", today_items, "rgba(157, 141, 245, 0.15)", "rgba(157, 141, 245, 0.6)")
+        self._add_section("🌅 Tomorrow", tomorrow_items, "rgba(93, 214, 181, 0.15)", "rgba(93, 214, 181, 0.6)")
+        self._add_section("📅 Next 7 Days", upcoming_items, "rgba(255, 255, 255, 0.05)", "rgba(255, 255, 255, 0.2)")
         
         self._s_lay.addStretch()
         
         # Show empty state if nothing
         if not (overdue_items or today_items or tomorrow_items or upcoming_items):
-            lbl = QLabel("\n\n✨ No upcoming deadlines!")
-            lbl.setStyleSheet(f"color:{C_TEXT_DIM}; font-size:14px; font-weight:bold; background: transparent; border: none;")
+            empty_box = QFrame()
+            empty_box.setStyleSheet("background: transparent; border: none;")
+            e_lay = QVBoxLayout(empty_box)
+            e_lay.setContentsMargins(10, 30, 10, 30)
+            lbl = QLabel("✨ All caught up!\nNo upcoming deadlines.")
+            lbl.setStyleSheet(f"color: {C_TEXT_DIM}; font-size: 13px; font-weight: 600; background: transparent; border: none;")
             lbl.setAlignment(Qt.AlignCenter)
-            self._s_lay.insertWidget(1, lbl)
+            e_lay.addWidget(lbl)
+            self._s_lay.addWidget(empty_box)
 
     def _add_section(self, title: str, items: list, bg_col: str, border_col: str):
-        if not items: return
+        if not items:
+            return
         
         hdr = QLabel(title)
-        hdr.setStyleSheet(f"font-size:14px; font-weight:800; color:{C_TEXT}; margin-top:8px; background: transparent; border: none;")
+        hdr.setStyleSheet(f"font-size: 13px; font-weight: 800; color: {C_TEXT}; margin-top: 6px; background: transparent; border: none;")
         self._s_lay.addWidget(hdr)
         
         for it in items:
-            card = AgendaCard(it["type"])
-            card.clicked.connect(self.request_spawn_widget.emit)
-            card.setStyleSheet(f"QFrame {{ background: {bg_col}; border: 1px solid {border_col}; border-radius: 8px; }} QFrame:hover {{ background: rgba(255,255,255,20); }}")
+            card = AgendaCard(it["type"], it.get("target_id", ""))
+            card.clicked_item.connect(self.request_focus_item.emit)
+            card.setStyleSheet(
+                f"#AgendaCard {{ "
+                f"  background: {bg_col}; "
+                f"  border: 1px solid {border_col}; "
+                f"  border-radius: 8px; "
+                f"}} "
+                f"#AgendaCard:hover {{ "
+                f"  background: rgba(255, 255, 255, 0.14); "
+                f"  border-color: rgba(255, 255, 255, 0.35); "
+                f"}} "
+                f"QLabel {{ background: transparent; border: none; }}"
+            )
             h_lay = QHBoxLayout(card)
             h_lay.setContentsMargins(12, 10, 12, 10)
+            h_lay.setSpacing(10)
             
             icon_lbl = QLabel()
             if it["type"] == "task":
@@ -6385,33 +7720,341 @@ class AgendaWidget(FloatingWidget):
                 icon_lbl.setText("📅")
                 color_accent = "#3b82f6"
                 
-            icon_lbl.setStyleSheet(f"font-size: 18px; color: {color_accent}; background: transparent; border: none;")
+            icon_lbl.setStyleSheet(f"font-size: 16px; color: {color_accent};")
             icon_lbl.setAlignment(Qt.AlignTop)
             h_lay.addWidget(icon_lbl)
             
             v_lay = QVBoxLayout()
-            v_lay.setSpacing(2)
+            v_lay.setSpacing(3)
+            v_lay.setContentsMargins(0, 0, 0, 0)
             
             title_lbl = QLabel(it['title'])
-            title_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: white; background: transparent; border: none;")
+            title_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #ffffff;")
             v_lay.addWidget(title_lbl)
             
             if it.get("text"):
                 sub_lbl = QLabel(it['text'])
-                sub_lbl.setStyleSheet("font-size: 11px; color: #ccc; background: transparent; border: none;")
+                sub_lbl.setStyleSheet("font-size: 11px; color: #b8b8b8;")
                 sub_lbl.setWordWrap(True)
                 v_lay.addWidget(sub_lbl)
                 
             if "Next 7" in title or "Overdue" in title:
-                date_lbl = QLabel(it['date'])
-                date_lbl.setStyleSheet(f"font-size: 10px; color: {color_accent}; font-weight: bold; background: transparent; border: none; margin-top: 4px;")
+                date_str = f"Overdue since: {it['date']}" if "Overdue" in title else f"Due: {it['date']}"
+                date_color = "#ef4444" if "Overdue" in title else color_accent
+                date_lbl = QLabel(date_str)
+                date_lbl.setStyleSheet(f"font-size: 10px; color: {date_color}; font-weight: 700; margin-top: 2px;")
                 v_lay.addWidget(date_lbl)
                 
             h_lay.addLayout(v_lay, 1)
             self._s_lay.addWidget(card)
 
 
+class _HotkeyBridge(QObject):
+    triggered = pyqtSignal()
+
+
+class QuickCaptureDialog(QDialog):
+    """Lightweight global quick-capture dialog for Tasks, Notes, and Timers."""
+    task_or_note_saved = pyqtSignal()
+    timer_requested    = pyqtSignal(int, int)
+
+    def __init__(self, data_ref: dict, parent=None):
+        super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMinimumWidth(430)
+        self._data_ref = data_ref
+        self._due_date: str | None = None
+        self._drag_pos = QPoint()
+        self._dragging = False
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+
+        card = QFrame()
+        card.setObjectName("DialogCard")
+        card.setStyleSheet(f"""
+            QFrame#DialogCard {{
+                background-color: #141424;
+                border: 1px solid rgba(157, 141, 245, 90);
+                border-radius: 16px;
+            }}
+        """)
+        card.installEventFilter(self)
+        self._card = card
+
+        vlay = QVBoxLayout(card)
+        vlay.setContentsMargins(18, 14, 18, 16)
+        vlay.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        title_lbl = QLabel("⚡  Quick Capture")
+        title_lbl.setStyleSheet(f"font-size:14px; font-weight:800; color:{C_TEXT}; background:transparent;")
+        hdr.addWidget(title_lbl)
+        hdr.addStretch()
+
+        close_btn = QPushButton("✕")
+        close_btn.setFixedSize(26, 26)
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; padding: 0px; color: {C_TEXT_DIM}; border-radius: 6px; font-size: 13px; }}"
+            f"QPushButton:hover {{ background: {C_BTN_DANGER}; color: white; }}"
+        )
+        close_btn.clicked.connect(self.reject)
+        hdr.addWidget(close_btn)
+        vlay.addLayout(hdr)
+
+        # Mode pills
+        from PyQt5.QtWidgets import QButtonGroup
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self._mode_btns = []
+        for idx, (lbl, accent) in enumerate([
+            ("📝  Task", C_ACCENT),
+            ("📒  Note", C_ACCENT2),
+            ("⏱  Timer", C_ACCENT3),
+        ]):
+            b = QPushButton(lbl)
+            b.setCheckable(True)
+            b.setFixedHeight(28)
+            b.setStyleSheet(
+                f"QPushButton {{ background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,16); "
+                f"border-radius: 14px; padding: 0px 14px; font-size: 11px; font-weight: 600; color: {C_TEXT_DIM}; }}"
+                f"QPushButton:checked {{ background: {accent}; border-color: {accent}; color: white; font-weight: 700; }}"
+            )
+            b.clicked.connect(lambda _=False, i=idx: self._switch_mode(i))
+            self._mode_group.addButton(b, idx)
+            self._mode_btns.append(b)
+            mode_row.addWidget(b)
+        mode_row.addStretch()
+        vlay.addLayout(mode_row)
+
+        self._stack = QStackedWidget()
+
+        # Page 0: Task
+        task_pg = QWidget()
+        task_pg.setStyleSheet("background: transparent;")
+        tl = QVBoxLayout(task_pg)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(8)
+        self._task_title = QLineEdit()
+        self._task_title.setPlaceholderText("What needs to get done?")
+        self._task_title.returnPressed.connect(self._submit)
+        tl.addWidget(self._task_title)
+
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
+        self._task_group = QComboBox()
+        self._task_group.addItem("Global", None)
+        for n in load_notes_file():
+            if n.get("id") and not n.get("deleted", False) and not n.get("hide_in_todo", False):
+                if n.get("is_task_group", False):
+                    self._task_group.addItem(n.get("title") or "Untitled Group", n.get("id"))
+        self._task_group.setStyleSheet(
+            f"QComboBox {{ background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,18); "
+            f"border-radius: 7px; padding: 5px 10px; color: {C_TEXT}; font-size: 12px; }}"
+            f"QComboBox QAbstractItemView {{ background: #181826; color: {C_TEXT}; selection-background-color: {C_ACCENT}; }}"
+        )
+        opt_row.addWidget(self._task_group, 1)
+
+        self._date_btn = QPushButton("🗓️  Date")
+        self._date_btn.setFixedHeight(30)
+        self._date_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,18); "
+            f"border-radius: 7px; padding: 0px 10px; font-size: 11px; color: {C_TEXT_DIM}; }}"
+            f"QPushButton:hover {{ border-color: {C_ACCENT}; color: white; }}"
+        )
+        self._date_btn.clicked.connect(self._pick_due_date)
+        opt_row.addWidget(self._date_btn)
+        tl.addLayout(opt_row)
+        self._stack.addWidget(task_pg)
+
+        # Page 1: Note
+        note_pg = QWidget()
+        note_pg.setStyleSheet("background: transparent;")
+        nl = QVBoxLayout(note_pg)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.setSpacing(8)
+        self._note_title = QLineEdit()
+        self._note_title.setPlaceholderText("Note title…")
+        nl.addWidget(self._note_title)
+        self._note_body = QTextEdit()
+        self._note_body.setPlaceholderText("Write a quick note…")
+        self._note_body.setFixedHeight(90)
+        nl.addWidget(self._note_body)
+        self._stack.addWidget(note_pg)
+
+        # Page 2: Timer
+        timer_pg = QWidget()
+        timer_pg.setStyleSheet("background: transparent;")
+        tml = QVBoxLayout(timer_pg)
+        tml.setContentsMargins(0, 0, 0, 0)
+        tml.setSpacing(8)
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        for mins in (5, 15, 25, 45):
+            pb = QPushButton(f"{mins}m")
+            pb.setFixedHeight(28)
+            pb.setStyleSheet(
+                f"QPushButton {{ background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,18); "
+                f"border-radius: 7px; padding: 0px 12px; font-size: 11px; font-weight: 600; color: {C_TEXT}; }}"
+                f"QPushButton:hover {{ background: rgba(244,114,182,70); border-color: {C_ACCENT3}; }}"
+            )
+            pb.clicked.connect(lambda _=False, m=mins: (self._timer_min.setValue(m), self._timer_sec.setValue(0)))
+            preset_row.addWidget(pb)
+        preset_row.addStretch()
+        tml.addLayout(preset_row)
+
+        spin_row = QHBoxLayout()
+        spin_row.setSpacing(8)
+        self._timer_min = QSpinBox()
+        self._timer_min.setRange(0, 99)
+        self._timer_min.setValue(25)
+        self._timer_min.setSuffix(" min")
+        self._timer_sec = QSpinBox()
+        self._timer_sec.setRange(0, 59)
+        self._timer_sec.setValue(0)
+        self._timer_sec.setSuffix(" sec")
+        spin_row.addWidget(self._timer_min)
+        spin_row.addWidget(self._timer_sec)
+        spin_row.addStretch()
+        tml.addLayout(spin_row)
+        self._stack.addWidget(timer_pg)
+
+        vlay.addWidget(self._stack)
+
+        foot = QHBoxLayout()
+        hint = QLabel("Shortcut: Ctrl+Shift+Space")
+        hint.setStyleSheet(f"color: {C_TEXT_DIM}; font-size: 10px; background: transparent;")
+        foot.addWidget(hint)
+        foot.addStretch()
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        foot.addWidget(cancel_btn)
+
+        self._submit_btn = QPushButton("Add Task")
+        self._submit_btn.setStyleSheet(
+            f"QPushButton {{ background: {C_ACCENT}; border: none; border-radius: 8px; "
+            f"padding: 6px 16px; font-weight: 700; color: white; }}"
+            f"QPushButton:hover {{ background: rgba(157,141,245,235); }}"
+        )
+        self._submit_btn.clicked.connect(self._submit)
+        foot.addWidget(self._submit_btn)
+        vlay.addLayout(foot)
+
+        outer.addWidget(card)
+        self._mode_btns[0].setChecked(True)
+        self._switch_mode(0)
+
+    def _switch_mode(self, idx: int) -> None:
+        self._stack.setCurrentIndex(idx)
+        labels = ["Add Task", "Save Note", "Start Timer"]
+        self._submit_btn.setText(labels[idx])
+        if idx == 0:
+            self._task_title.setFocus()
+        elif idx == 1:
+            self._note_title.setFocus()
+        else:
+            self._timer_min.setFocus()
+
+    def _pick_due_date(self) -> None:
+        action, date_str = pick_date_dialog(self, self._due_date)
+        if action == "set" and date_str:
+            self._due_date = date_str
+            self._date_btn.setText(f"🗓️  {date_str}")
+        elif action == "clear":
+            self._due_date = None
+            self._date_btn.setText("🗓️  Date")
+
+    def _submit(self) -> None:
+        mode = self._stack.currentIndex()
+        if mode == 0:
+            title = self._task_title.text().strip()
+            if not title:
+                return
+            entry = {
+                "title":       title,
+                "description": "",
+                "done":        False,
+                "uuid":        str(_uuid_mod.uuid4()),
+                "updated_at":  time.time(),
+                "note_id":     self._task_group.currentData(),
+            }
+            if self._due_date:
+                entry["due_date"] = self._due_date
+            with DATA_LOCK:
+                self._data_ref.setdefault("todos", []).append(entry)
+            save_data(self._data_ref)
+            self.task_or_note_saved.emit()
+            self.accept()
+        elif mode == 1:
+            title = self._note_title.text().strip()
+            body  = self._note_body.toPlainText().strip()
+            if not title and not body:
+                return
+            now_iso = datetime.now().isoformat()
+            with DATA_LOCK:
+                notes = load_notes_file()
+                notes.append({
+                    "id":      str(_uuid_mod.uuid4()),
+                    "title":   title,
+                    "body":    body,
+                    "color":   "#1e1e2e",
+                    "pinned":  False,
+                    "created": now_iso,
+                    "updated": now_iso,
+                    "deleted": False,
+                })
+                save_notes_file(notes)
+            self.task_or_note_saved.emit()
+            self.accept()
+        else:
+            mins = self._timer_min.value()
+            secs = self._timer_sec.value()
+            if mins == 0 and secs == 0:
+                return
+            self.timer_requested.emit(mins, secs)
+            self.accept()
+
+    def eventFilter(self, obj, event):
+        if obj is self._card:
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._dragging = True
+                self._drag_pos = event.globalPos() - self.frameGeometry().topLeft()
+                return True
+            elif event.type() == QEvent.MouseMove and self._dragging:
+                self.move(event.globalPos() - self._drag_pos)
+                return True
+            elif event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                self._dragging = False
+                return True
+        return super().eventFilter(obj, event)
+
+
 class Launcher(QWidget):
+    # Registry of widget types:
+    # (type_key, widget_cls, singleton_attr, launch_btn_attr, close_btn_attr, label, is_singleton)
+    _WIDGET_SPECS = [
+        ("clock",      ClockWidget,              "_clock_widget",      "_btn_clock",      "_close_clock",      "Clock",              True),
+        ("timer",      TimerWidget,              None,                 "_btn_timer",      "_close_timer",      "Timer & Alarm",      False),
+        ("todo",       TodoWidget,               "_todo_widget",       "_btn_todo",       "_close_todo",       "To-Do",              True),
+        ("clipboard",  ClipboardWidget,          "_clipboard_widget",  "_btn_clipboard",  "_close_clipboard",  "Clipboard History",  True),
+        ("smartnotes", SmartNotesFloatingWidget, "_notes_widget",      "_btn_notes",      "_close_notes",      "Smart Notes",        True),
+        ("agenda",     AgendaWidget,             "_agenda_widget",     "_btn_agenda",     "_close_agenda",     "Agenda Dashboard",   True),
+        ("calendar",   CalendarWidget,           "_calendar_widget",   "_btn_calendar",   "_close_calendar",   "Calendar",           True),
+        ("sysmonitor", SysMonitorFloatingWidget, "_sysmonitor_widget", "_btn_sysmonitor", "_close_sysmonitor", "System Monitor",     True),
+        ("prayer",     PrayerTimesWidget,        "_prayer_widget",     "_btn_prayer",     "_close_prayer",     "Prayer Times",       True),
+        ("fileshare",  FileShareWidget,          "_fileshare_widget",  "_btn_fileshare",  "_close_fileshare",  "File Share",         True),
+        ("pomodoro",   PomodoroWidget,           "_pomodoro_widget",   "_btn_pomodoro",   None,                "Pomodoro",           True),
+        ("radar",      InterruptionRadarWidget,  "_radar_widget",      "_btn_radar",      None,                "Interruption Radar", True),
+        ("keystrokes", KeystrokeWidget,          "_keystroke_widget",  "_btn_keystroke",  None,                "Keystroke Rhythm",   True),
+        ("topography", TopographyWidget,         "_topography_widget", "_btn_topography", None,                "Desktop Topography", True),
+    ]
+
     def __init__(self, data_ref: dict):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -6437,9 +8080,20 @@ class Launcher(QWidget):
         self._fileshare_widget: FileShareWidget          | None = None
         self._agenda_widget:    AgendaWidget             | None = None
 
+        self._hotkey_bridge = _HotkeyBridge(self)
+        self._hotkey_bridge.triggered.connect(self._open_quick_capture)
+        self._hotkey_listener = None
+
+        self._prayer_service = PrayerService.get_shared()
+        self._prayer_service.set_notifier(self._notify_prayer_tray)
+        self._prayer_service.settings_changed.connect(self._sync_prayer_tray_menu)
+        self._prayer_service.adhan_state_changed.connect(self._sync_prayer_tray_menu)
+
         self._build_ui()
         self._build_tray()
+        self._sync_prayer_tray_menu()
         self._restore_widgets()
+        self._start_global_hotkey()
 
     # ── UI ────────────────────────────────────────────────────────────────────
 
@@ -6477,28 +8131,24 @@ class Launcher(QWidget):
         hrow.addWidget(close_btn)
         cv.addLayout(hrow)
 
-        # ── spawn buttons (keep: clock, timer, todo, clipboard, notes) ─────────
-        self._btn_clock = self._make_launch_btn(
-            "🕐  Add Clock Widget",  self._spawn_clock,     "#7c6af7")
-        self._btn_timer = self._make_launch_btn(
-            "⏱  Add Timer & Alarm", self._spawn_timer,     "#56cfb2")
-        self._btn_todo  = self._make_launch_btn(
-            "📝  Add To-Do Widget",  self._spawn_todo,      "#f79c6a")
-        self._btn_clipboard = self._make_launch_btn(
-            "📋  Clipboard History", self._spawn_clipboard, "#a78bfa")
-        self._btn_notes = self._make_launch_btn(
-            "📒  Smart Notes",       self._spawn_notes,     "#9d8df5")
-        self._btn_agenda = self._make_launch_btn(
-            "📌  Agenda Dashboard",   self._spawn_agenda,     "#f472b6")
-        self._btn_calendar = self._make_launch_btn(
-            "📅  Calendar",           self._spawn_calendar,   "#3b82f6")
-        self._btn_sysmonitor = self._make_launch_btn(
-            "💻  System Monitor",     self._spawn_sysmonitor, "#fb923c")
-        self._btn_prayer = self._make_launch_btn(
-            "🕌  Prayer Times",       self._spawn_prayer,     "#10b981")
-        self._btn_fileshare = self._make_launch_btn(
-            "📁  File Share",         self._spawn_fileshare,  "#22c55e")
-
+        # ── spawn rows (launch button + contextual ✕ close button) ────────────
+        _rows_cfg = [
+            ("_btn_clock",      "_close_clock",      "🕐  Add Clock Widget",  self._spawn_clock,      ClockWidget,              "#7c6af7"),
+            ("_btn_timer",      "_close_timer",      "⏱  Add Timer & Alarm", self._spawn_timer,      TimerWidget,              "#56cfb2"),
+            ("_btn_todo",       "_close_todo",       "📝  Add To-Do Widget",  self._spawn_todo,       TodoWidget,               "#f79c6a"),
+            ("_btn_clipboard",  "_close_clipboard",  "📋  Clipboard History", self._spawn_clipboard,  ClipboardWidget,          "#a78bfa"),
+            ("_btn_notes",      "_close_notes",      "📒  Smart Notes",       self._spawn_notes,      SmartNotesFloatingWidget, "#9d8df5"),
+            ("_btn_agenda",     "_close_agenda",     "📌  Agenda Dashboard",  self._spawn_agenda,     AgendaWidget,             "#f472b6"),
+            ("_btn_calendar",   "_close_calendar",   "📅  Calendar",          self._spawn_calendar,   CalendarWidget,           "#3b82f6"),
+            ("_btn_sysmonitor", "_close_sysmonitor", "💻  System Monitor",    self._spawn_sysmonitor, SysMonitorFloatingWidget, "#fb923c"),
+            ("_btn_prayer",     "_close_prayer",     "🕌  Prayer Times",      self._spawn_prayer,     PrayerTimesWidget,        "#10b981"),
+            ("_btn_fileshare",  "_close_fileshare",  "📁  File Share",        self._spawn_fileshare,  FileShareWidget,          "#22c55e"),
+        ]
+        for btn_attr, close_attr, label, slot, cls, color in _rows_cfg:
+            row_w, launch_btn, row_close_btn = self._make_widget_row(label, slot, cls, color)
+            setattr(self, btn_attr, launch_btn)
+            setattr(self, close_attr, row_close_btn)
+            cv.addWidget(row_w)
 
         # Keep hidden button attrs for close-map compatibility
         self._btn_pomodoro   = None
@@ -6506,22 +8156,21 @@ class Launcher(QWidget):
         self._btn_keystroke  = None
         self._btn_topography = None
 
-        cv.addWidget(self._btn_clock)
-        cv.addWidget(self._btn_timer)
-        cv.addWidget(self._btn_todo)
-        cv.addWidget(self._btn_clipboard)
-        cv.addWidget(self._btn_notes)
-        cv.addWidget(self._btn_agenda)
-        cv.addWidget(self._btn_calendar)
-        cv.addWidget(self._btn_sysmonitor)
-        cv.addWidget(self._btn_prayer)
-        cv.addWidget(self._btn_fileshare)
-
         # separator
         sep = QFrame()
         sep.setFrameShape(QFrame.HLine)
         sep.setStyleSheet(f"background:{C_BORDER}; border:none; max-height:1px; margin:2px 0;")
         cv.addWidget(sep)
+
+        # Pair Phone button
+        self._btn_quick_capture = QPushButton("⚡  Quick Capture  (Ctrl+Shift+Space)")
+        self._btn_quick_capture.setObjectName("LaunchBtn")
+        self._btn_quick_capture.setStyleSheet(
+            "#LaunchBtn { text-align: left; padding-left: 14px; }"
+            "#LaunchBtn:hover { border-left: 4px solid #f59e0b; padding-left: 10px; }"
+        )
+        self._btn_quick_capture.clicked.connect(self._open_quick_capture)
+        cv.addWidget(self._btn_quick_capture)
 
         # Pair Phone button
         self._btn_pair = QPushButton("📱  Pair Phone (Android App)")
@@ -6568,6 +8217,28 @@ class Launcher(QWidget):
         )
         return btn
 
+    def _make_widget_row(self, label: str, slot, close_cls, color: str) -> tuple[QWidget, QPushButton, QPushButton]:
+        row_w = QWidget()
+        row_w.setStyleSheet("background: transparent;")
+        row_lay = QHBoxLayout(row_w)
+        row_lay.setContentsMargins(0, 0, 0, 0)
+        row_lay.setSpacing(6)
+
+        launch_btn = self._make_launch_btn(label, slot, color)
+        launch_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        row_lay.addWidget(launch_btn, 1)
+
+        close_btn = QPushButton("✕")
+        close_btn.setObjectName("HubWidgetCloseBtn")
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setFixedWidth(38)
+        close_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        close_btn.setVisible(False)
+        close_btn.clicked.connect(lambda _=False, c=close_cls: self._close_widgets_of_type(c))
+        row_lay.addWidget(close_btn)
+
+        return row_w, launch_btn, close_btn
+
     # ── tray ──────────────────────────────────────────────────────────────────
 
     def _build_tray(self) -> None:
@@ -6586,10 +8257,24 @@ class Launcher(QWidget):
             QMenu::item {{ padding: 6px 20px; border-radius:4px; }}
             QMenu::item:selected {{ background: rgba(124,106,247,160); }}
         """)
+        capture_act = QAction("⚡ Quick Capture  (Ctrl+Shift+Space)", self)
+        capture_act.triggered.connect(self._open_quick_capture)
+        self._tray_prayer_bg_act = QAction("🕌 Background Prayer Alerts", self)
+        self._tray_prayer_bg_act.setCheckable(True)
+        self._tray_prayer_bg_act.setChecked(self._prayer_service.is_always_on)
+        self._tray_prayer_bg_act.triggered.connect(
+            lambda checked: self._prayer_service.set_always_on(checked)
+        )
+        self._tray_stop_adhan_act = QAction("🔇 Stop Adhan / Takbir Sound", self)
+        self._tray_stop_adhan_act.triggered.connect(self._prayer_service.stop_sound)
+        self._tray_stop_adhan_act.setVisible(is_adhan_playing())
         show_act = QAction("Show Launcher", self)
-        show_act.triggered.connect(lambda: (self.show(), self.raise_(), self.activateWindow()))
+        show_act.triggered.connect(self.show_and_focus)
         quit_act = QAction("Quit", self)
         quit_act.triggered.connect(self._quit)
+        menu.addAction(capture_act)
+        menu.addAction(self._tray_prayer_bg_act)
+        menu.addAction(self._tray_stop_adhan_act)
         menu.addAction(show_act)
         menu.addSeparator()
         menu.addAction(quit_act)
@@ -6598,15 +8283,84 @@ class Launcher(QWidget):
         self._tray.activated.connect(self._tray_activated)
         self._tray.show()
 
+    def _notify_prayer_tray(self, title: str, body: str, duration_ms: int = 9000) -> None:
+        if hasattr(self, "_tray") and self._tray and QSystemTrayIcon.supportsMessages():
+            self._tray.showMessage(title, body, QSystemTrayIcon.Information, duration_ms)
+
+    def _sync_prayer_tray_menu(self, *_args) -> None:
+        if hasattr(self, "_tray_prayer_bg_act") and self._tray_prayer_bg_act:
+            self._tray_prayer_bg_act.blockSignals(True)
+            self._tray_prayer_bg_act.setChecked(self._prayer_service.is_always_on)
+            self._tray_prayer_bg_act.blockSignals(False)
+        if hasattr(self, "_tray_stop_adhan_act") and self._tray_stop_adhan_act:
+            self._tray_stop_adhan_act.setVisible(is_adhan_playing())
+
+    def show_and_focus(self) -> None:
+        self.show()
+        self._ensure_widget_on_screen(self)
+        self.raise_()
+        self.activateWindow()
+
     def _tray_activated(self, reason) -> None:
         if reason == QSystemTrayIcon.DoubleClick:
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            self.show_and_focus()
+
+    def _start_global_hotkey(self) -> None:
+        if not _HAS_PYNPUT:
+            return
+        try:
+            def _on_activate():
+                self._hotkey_bridge.triggered.emit()
+
+            self._hotkey_listener = _pynput_kb.GlobalHotKeys({
+                "<ctrl>+<shift>+<space>": _on_activate,
+            })
+            self._hotkey_listener.daemon = True
+            self._hotkey_listener.start()
+        except Exception as e:
+            print(f"[WARN] Could not start global hotkey listener: {e}")
+            self._hotkey_listener = None
+
+    def _open_quick_capture(self) -> None:
+        dlg = QuickCaptureDialog(self._data_ref, parent=None)
+        dlg.task_or_note_saved.connect(self._on_local_data_changed)
+        dlg.timer_requested.connect(self._start_quick_timer)
+        self._center_widget_on_screen(dlg, self._get_target_screen())
+        dlg.exec_()
+
+    def _start_quick_timer(self, minutes: int, seconds: int) -> None:
+        x, y = self._default_pos()
+        w = TimerWidget(self._next_widget_id(), self._data_ref, x, y)
+        self._register(w, "timer", x, y)
+        w.start_countdown(minutes, seconds)
+
+    def cleanup_on_quit(self) -> None:
+        QApplication.instance().setProperty("is_quitting", True)
+        if self._hotkey_listener is not None:
+            try:
+                self._hotkey_listener.stop()
+            except Exception:
+                pass
+            self._hotkey_listener = None
+        if hasattr(self, "_prayer_service") and self._prayer_service is not None:
+            self._prayer_service.stop()
+            PrayerService.reset_shared()
+        stop_all_sounds()
+        for w in list(self._widgets):
+            try:
+                w.close()
+            except Exception:
+                pass
+        srv = getattr(Launcher, "_sync_server", None)
+        if srv is not None:
+            try:
+                srv.stop()
+            except Exception:
+                pass
+        save_data(self._data_ref)
 
     def _quit(self) -> None:
-        QApplication.instance().setProperty("is_quitting", True)
-        save_data(self._data_ref)
+        self.cleanup_on_quit()
         QApplication.quit()
 
     # ── dragging (entire launcher card) ──────────────────────────────────────
@@ -6638,7 +8392,7 @@ class Launcher(QWidget):
         dlg = QDialog(self)
         dlg.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
         dlg.setAttribute(Qt.WA_TranslucentBackground, True)
-        dlg.setFixedSize(380, 560)
+        dlg.setFixedWidth(396)
 
         outer = QVBoxLayout(dlg)
         outer.setContentsMargins(8, 8, 8, 8)
@@ -6685,6 +8439,7 @@ class Launcher(QWidget):
             QPushButton {{
                 background: transparent;
                 border: none;
+                padding: 0px;
                 color: {C_TEXT_DIM};
                 font-size: 13px;
                 border-radius: 13px;
@@ -6728,15 +8483,37 @@ class Launcher(QWidget):
             )
             vlay.addWidget(qr_frame, 0, Qt.AlignCenter)
 
-            # IP info label badge
-            ip_lbl = QLabel(f"Desktop IP:  {srv.local_ip}:{srv.port}")
+            # IP & live sync server status badges
+            all_ips_str = ", ".join(srv.all_ips)
+            ip_lbl = QLabel(f"Desktop IP:  {srv.local_ip}:{srv.port}\nAll IPs: {all_ips_str}")
+            ip_lbl.setWordWrap(True)
             ip_lbl.setStyleSheet(
                 f"font-size:11px; color:{C_TEXT_DIM}; font-family:monospace; "
                 f"background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,14); "
-                f"border-radius: 6px; padding: 4px 10px;"
+                f"border-radius: 6px; padding: 6px 10px;"
             )
             ip_lbl.setAlignment(Qt.AlignCenter)
             vlay.addWidget(ip_lbl)
+
+            if getattr(srv, "is_listening", False):
+                udp_txt = "UDP 7789 active" if getattr(srv, "discovery_active", False) else "UDP 7789 busy"
+                srv_status = QLabel(f"🟢  Sync Server listening on port {srv.port} ({udp_txt})")
+                srv_status.setStyleSheet(
+                    f"font-size:11px; font-weight:700; color:{C_ACCENT2}; "
+                    f"background: rgba(93,214,181,18); border: 1px solid rgba(93,214,181,45); "
+                    f"border-radius: 6px; padding: 5px 8px;"
+                )
+            else:
+                b_err = getattr(srv, "bind_error", "") or "not bound yet (check if another instance is open)"
+                srv_status = QLabel(f"🔴  Sync port {srv.port} unavailable: {b_err}")
+                srv_status.setStyleSheet(
+                    "font-size:11px; font-weight:700; color:#f87171; "
+                    "background: rgba(235,75,75,24); border: 1px solid rgba(235,75,75,70); "
+                    "border-radius: 6px; padding: 5px 8px;"
+                )
+            srv_status.setWordWrap(True)
+            srv_status.setAlignment(Qt.AlignCenter)
+            vlay.addWidget(srv_status)
 
             def _update_qr(uri: str):
                 if _HAS_QRCODE:
@@ -6761,9 +8538,39 @@ class Launcher(QWidget):
                     )
                     qr_frame.setStyleSheet(f"color:{C_TEXT}; font-size:10px; padding:8px;")
                     qr_frame.setWordWrap(True)
-                ip_lbl.setText(f"Desktop IP:  {srv.local_ip}:{srv.port}")
+                ip_lbl.setText(f"Desktop IP:  {srv.local_ip}:{srv.port}\nAll IPs: {', '.join(srv.all_ips)}")
 
             _update_qr(qr_uri)
+
+            def _allow_firewall():
+                try:
+                    exe_path = str(Path(sys.executable).resolve())
+                    tcp_port = int(srv.port)
+                    cmd = (
+                        f'netsh advfirewall firewall delete rule name="WidJett Sync TCP" & '
+                        f'netsh advfirewall firewall delete rule name="WidJett Discovery UDP" & '
+                        f'netsh advfirewall firewall add rule name="WidJett Sync TCP" dir=in action=allow '
+                        f'protocol=TCP localport={tcp_port} profile=any enable=yes program="{exe_path}" & '
+                        f'netsh advfirewall firewall add rule name="WidJett Discovery UDP" dir=in action=allow '
+                        f'protocol=UDP localport=7789 profile=any enable=yes program="{exe_path}"'
+                    )
+                    res = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f"/c {cmd}", None, 0)
+                    if res > 32:
+                        srv_status.setText("🟢  Windows Firewall rules requested — try syncing from your phone now")
+                    else:
+                        srv_status.setText("⚠️  Firewall elevation was cancelled (required to open ports 7788/7789)")
+                except Exception as fw_err:
+                    srv_status.setText(f"⚠️  Could not update Windows Firewall: {fw_err}")
+
+            btn_fw = QPushButton("🛡️  Allow Phone Sync in Windows Firewall (Ports 7788/7789)")
+            btn_fw.setCursor(Qt.PointingHandCursor)
+            btn_fw.setStyleSheet(
+                f"QPushButton {{ background: rgba(34,211,238,24); border: 1px solid rgba(34,211,238,85); "
+                f"border-radius: 7px; padding: 6px; font-size: 11px; font-weight: 600; color: #67e8f9; }}\n"
+                f"QPushButton:hover {{ background: rgba(34,211,238,55); color: white; }}"
+            )
+            btn_fw.clicked.connect(_allow_firewall)
+            vlay.addWidget(btn_fw)
 
             btn_reset = QPushButton("🔄 Reset Pairing (Generate New QR)")
             btn_reset.setCursor(Qt.PointingHandCursor)
@@ -6799,41 +8606,131 @@ class Launcher(QWidget):
         self._next_id += 1
         return _id
 
+    def _get_target_screen(self):
+        if self.isVisible():
+            scr = QApplication.screenAt(self.frameGeometry().center())
+            if scr is not None:
+                return scr
+        return QApplication.primaryScreen()
+
+    def _center_widget_on_screen(self, w: QWidget, screen=None) -> tuple[int, int]:
+        if screen is None or screen not in QApplication.screens():
+            screen = self._get_target_screen()
+        if screen is None:
+            return w.x(), w.y()
+        geom = screen.availableGeometry()
+        ww = w.width() if w.width() > 0 else w.sizeHint().width()
+        wh = w.height() if w.height() > 0 else w.sizeHint().height()
+        cx = geom.x() + max(0, (geom.width() - ww) // 2)
+        cy = geom.y() + max(0, (geom.height() - wh) // 2)
+        w.move(cx, cy)
+        return cx, cy
+
+    def _is_window_reachable(self, w: QWidget) -> bool:
+        """Return True if a grab-able strip of the window's title bar is visible on a connected monitor."""
+        ww = max(w.width(), 120)
+        title_rect = QRect(w.x(), w.y(), ww, 44)
+        for scr in QApplication.screens():
+            inter = scr.availableGeometry().intersected(title_rect)
+            if inter.width() >= 48 and inter.height() >= 16:
+                return True
+        return False
+
+    def _ensure_widget_on_screen(self, w: QWidget) -> None:
+        try:
+            if not self._is_window_reachable(w):
+                self._center_widget_on_screen(w, QApplication.primaryScreen())
+                if isinstance(w, FloatingWidget):
+                    w._save_position()
+        except RuntimeError:
+            pass
+
+    def _on_screens_changed(self, _screen=None) -> None:
+        QTimer.singleShot(250, self._reclaim_offscreen_windows)
+
+    def _reclaim_offscreen_windows(self) -> None:
+        for w in list(self._widgets):
+            try:
+                if w.isVisible():
+                    self._ensure_widget_on_screen(w)
+            except RuntimeError:
+                pass
+        if self.isVisible():
+            self._ensure_widget_on_screen(self)
+
     def _default_pos(self) -> tuple[int, int]:
-        screen = QApplication.primaryScreen().availableGeometry()
-        offset = len(self._widgets) * 28
-        return screen.x() + 80 + offset, screen.y() + 80 + offset
+        screen = self._get_target_screen()
+        if screen is None:
+            return 200, 200
+        geom = screen.availableGeometry()
+        return geom.center().x() - 160, geom.center().y() - 120
+
+    def _sync_hub_buttons(self) -> None:
+        """Keep Hub launch buttons and contextual close (✕) buttons in sync with open widgets."""
+        for _key, cls, attr, btn_attr, close_attr, label, is_singleton in self._WIDGET_SPECS:
+            is_open = (
+                getattr(self, attr, None) is not None
+                if is_singleton and attr
+                else any(isinstance(w, cls) for w in self._widgets)
+            )
+            btn = getattr(self, btn_attr, None) if btn_attr else None
+            if btn is not None and is_singleton:
+                btn.setEnabled(not is_open)
+                btn.setToolTip(f"{label} is already open" if is_open else "")
+
+            cbtn = getattr(self, close_attr, None) if close_attr else None
+            if cbtn is not None:
+                cbtn.setVisible(is_open)
+                if is_open:
+                    count = sum(1 for w in self._widgets if isinstance(w, cls))
+                    cbtn.setToolTip(
+                        f"Close all {count} {label} widgets" if count > 1 else f"Close {label}"
+                    )
+
+    def _close_widgets_of_type(self, cls) -> None:
+        """Close all open widgets matching cls from the Hub."""
+        for w in list(self._widgets):
+            if isinstance(w, cls):
+                w.close()
 
     def _register(self, w: FloatingWidget, wtype: str,
                    x: int, y: int) -> None:
-        """Connect signals and save to persistence."""
+        """Connect signals, center on screen, and save to persistence."""
         w.closed.connect(self._on_widget_closed)
         w.data_changed.connect(self._on_sync_completed)
         w.local_data_changed.connect(self._on_local_data_changed)
         w.request_spawn_widget.connect(self._handle_spawn)
+        w.request_focus_item.connect(self._handle_focus_item)
+
+        target_screen = self._get_target_screen()
+        cx, cy = self._center_widget_on_screen(w, target_screen)
+
         w.show()
         w.raise_()
         w.activateWindow()
         self._widgets.append(w)
         if not any(e.get("id") == w._widget_id for e in self._data_ref["widgets"]):
             self._data_ref["widgets"].append(
-                {"id": w._widget_id, "type": wtype, "x": x, "y": y}
+                {"id": w._widget_id, "type": wtype, "x": cx, "y": cy}
             )
             save_data(self._data_ref)
 
+        self._sync_hub_buttons()
+
+        def _finalize_center():
+            if w in self._widgets:
+                try:
+                    self._center_widget_on_screen(w, target_screen)
+                    w._save_position()
+                except RuntimeError:
+                    pass
+
+        QTimer.singleShot(0, _finalize_center)
+
     def _spawn_clock(self) -> None:
-        if self._clock_widget is not None:
-            # Bring existing one to front
-            self._clock_widget.unminimize()
-            self._clock_widget.raise_()
-            self._clock_widget.activateWindow()
-            return
-        x, y = self._default_pos()
-        w = ClockWidget(self._next_widget_id(), self._data_ref, x, y)
-        self._clock_widget = w
-        self._btn_clock.setEnabled(False)
-        self._btn_clock.setToolTip("Clock is already open")
-        self._register(w, "clock", x, y)
+        self._spawn_singleton(
+            "_clock_widget", ClockWidget,
+            "_btn_clock", "Clock", "clock")
 
     def _spawn_timer(self) -> None:
         x, y = self._default_pos()
@@ -6841,36 +8738,25 @@ class Launcher(QWidget):
         self._register(w, "timer", x, y)
 
     def _spawn_todo(self) -> None:
-        if self._todo_widget is not None:
-            self._todo_widget.unminimize()
-            self._todo_widget.raise_()
-            self._todo_widget.activateWindow()
-            return
-        x, y = self._default_pos()
-        w = TodoWidget(self._next_widget_id(), self._data_ref, x, y)
-        self._todo_widget = w
-        self._btn_todo.setEnabled(False)
-        self._btn_todo.setToolTip("To-Do list is already open")
-        self._register(w, "todo", x, y)
+        self._spawn_singleton(
+            "_todo_widget", TodoWidget,
+            "_btn_todo", "To-Do list", "todo")
 
     # ── New widget spawners ───────────────────────────────────────────────────
 
     def _spawn_singleton(self, attr: str, cls, btn_attr: str,
                           label: str, type_key: str) -> None:
-        """Generic singleton spawn helper used by all new widgets."""
+        """Generic singleton spawn helper used by singleton widgets."""
         existing = getattr(self, attr)
         if existing is not None:
             existing.unminimize()
+            self._ensure_widget_on_screen(existing)
             existing.raise_()
             existing.activateWindow()
             return
         x, y = self._default_pos()
         w = cls(self._next_widget_id(), self._data_ref, x, y)
         setattr(self, attr, w)
-        btn = getattr(self, btn_attr, None)
-        if btn is not None:
-            btn.setEnabled(False)
-            btn.setToolTip(f"{label} is already open")
         self._register(w, type_key, x, y)
 
 
@@ -6965,42 +8851,41 @@ class Launcher(QWidget):
         if w in self._widgets:
             self._widgets.remove(w)
 
-        # Map widget class → (attr name, button attr name)
-        _close_map = [
-            (ClockWidget,                "_clock_widget",      "_btn_clock"),
-            (TodoWidget,                 "_todo_widget",       "_btn_todo"),
-            (ClipboardWidget,            "_clipboard_widget",  "_btn_clipboard"),
-            (PomodoroWidget,             "_pomodoro_widget",   "_btn_pomodoro"),
-            (InterruptionRadarWidget,    "_radar_widget",      "_btn_radar"),
-            (KeystrokeWidget,            "_keystroke_widget",  "_btn_keystroke"),
-            (TopographyWidget,           "_topography_widget", "_btn_topography"),
-            (SmartNotesFloatingWidget,   "_notes_widget",      "_btn_notes"),
-            (SysMonitorFloatingWidget,   "_sysmonitor_widget", "_btn_sysmonitor"),
-            (CalendarWidget,             "_calendar_widget",   "_btn_calendar"),
-            (PrayerTimesWidget,          "_prayer_widget",     "_btn_prayer"),
-            (FileShareWidget,            "_fileshare_widget",  "_btn_fileshare"),
-            (AgendaWidget,               "_agenda_widget",     "_btn_agenda"),
-        ]
-        for cls, attr, btn_attr in _close_map:
-            if isinstance(w, cls):
+        for _key, cls, attr, _btn_attr, _close_attr, _label, is_singleton in self._WIDGET_SPECS:
+            if isinstance(w, cls) and is_singleton and attr:
                 setattr(self, attr, None)
-                btn = getattr(self, btn_attr)
-                if btn is not None:
-                    btn.setEnabled(True)
-                    btn.setToolTip("")
                 break
+        self._sync_hub_buttons()
 
     def _handle_spawn(self, wtype: str) -> None:
         if wtype == "task": self._spawn_todo()
         elif wtype == "note": self._spawn_notes()
         elif wtype == "event": self._spawn_calendar()
 
+    def _handle_focus_item(self, wtype: str, target_id: str) -> None:
+        if wtype == "task":
+            self._spawn_todo()
+            if self._todo_widget is not None:
+                self._todo_widget.focus_group(target_id or None)
+        elif wtype == "note":
+            self._spawn_notes()
+            if self._notes_widget is not None and target_id:
+                QTimer.singleShot(
+                    0,
+                    lambda nid=target_id: self._notes_widget.open_note(nid) if self._notes_widget else None,
+                )
+        elif wtype == "event":
+            self._spawn_calendar()
+            if self._calendar_widget is not None and target_id:
+                self._calendar_widget.focus_date(target_id)
+
     def _on_local_data_changed(self) -> None:
         save_data(self._data_ref)
+        if hasattr(self, "_prayer_service") and self._prayer_service is not None:
+            self._prayer_service.reload_settings()
         for w in self._widgets:
             if isinstance(w, TodoWidget) and w.isVisible():
                 w._refresh_tabs()
-                w._refresh_list()
             elif isinstance(w, SmartNotesFloatingWidget):
                 w.reload_notes()
             elif isinstance(w, CalendarWidget) and w.isVisible():
@@ -7032,31 +8917,15 @@ class Launcher(QWidget):
     # ── restore saved widgets ─────────────────────────────────────────────────
 
     def _restore_widgets(self) -> None:
-        TYPE_MAP = {
-            "clock":      ClockWidget,
-            "timer":      TimerWidget,
-            "todo":       TodoWidget,
-            "clipboard":  ClipboardWidget,
-            "pomodoro":   PomodoroWidget,
-            "radar":      InterruptionRadarWidget,
-            "keystrokes": KeystrokeWidget,
-            "topography": TopographyWidget,
-            "smartnotes": SmartNotesFloatingWidget,
-            "sysmonitor": SysMonitorFloatingWidget,
-            "calendar":   CalendarWidget,
-            "prayer":     PrayerTimesWidget,
-            "fileshare":  FileShareWidget,
-            "agenda":     AgendaWidget,
-        }
+        spec_by_type = {spec[0]: spec for spec in self._WIDGET_SPECS}
         for entry in list(self._data_ref.get("widgets", [])):
-            cls = TYPE_MAP.get(entry.get("type"))
-            if cls is None:
+            spec = spec_by_type.get(entry.get("type"))
+            if spec is None:
                 continue
+            _key, cls, attr, _btn_attr, _close_attr, _label, is_singleton = spec
 
             # Singleton enforcement during restore
-            if cls is ClockWidget and self._clock_widget is not None:
-                continue
-            if cls is TodoWidget and self._todo_widget is not None:
+            if is_singleton and attr and getattr(self, attr, None) is not None:
                 continue
 
             wid = entry.get("id", self._next_widget_id())
@@ -7073,35 +8942,22 @@ class Launcher(QWidget):
             w.data_changed.connect(self._on_sync_completed)
             w.local_data_changed.connect(self._on_local_data_changed)
             w.request_spawn_widget.connect(self._handle_spawn)
+            w.request_focus_item.connect(self._handle_focus_item)
             w.show()
             w.raise_()
             w.activateWindow()
             self._widgets.append(w)
 
-            # Update singleton references and disable launch buttons
-            _restore_map = [
-                (ClockWidget,                "_clock_widget",      "_btn_clock",      "Clock"),
-                (TodoWidget,                 "_todo_widget",       "_btn_todo",       "To-Do"),
-                (ClipboardWidget,            "_clipboard_widget",  "_btn_clipboard",  "Clipboard History"),
-                (PomodoroWidget,             "_pomodoro_widget",   "_btn_pomodoro",   "Pomodoro"),
-                (InterruptionRadarWidget,    "_radar_widget",      "_btn_radar",      "Interruption Radar"),
-                (KeystrokeWidget,            "_keystroke_widget",  "_btn_keystroke",  "Keystroke Rhythm"),
-                (TopographyWidget,           "_topography_widget", "_btn_topography", "Desktop Topography"),
-                (SmartNotesFloatingWidget,   "_notes_widget",      "_btn_notes",      "Smart Notes"),
-                (SysMonitorFloatingWidget,   "_sysmonitor_widget", "_btn_sysmonitor", "System Monitor"),
-                (CalendarWidget,             "_calendar_widget",   "_btn_calendar",   "Calendar"),
-                (PrayerTimesWidget,          "_prayer_widget",     "_btn_prayer",     "Prayer Times"),
-                (FileShareWidget,            "_fileshare_widget",  "_btn_fileshare",  "File Share"),
-                (AgendaWidget,               "_agenda_widget",     "_btn_agenda",     "Agenda Dashboard"),
-            ]
-            for rcls, attr, btn_attr, label in _restore_map:
-                if cls is rcls:
-                    setattr(self, attr, w)
-                    btn = getattr(self, btn_attr)
-                    if btn is not None:
-                        btn.setEnabled(False)
-                        btn.setToolTip(f"{label} is already open")
-                    break
+            if is_singleton and attr:
+                setattr(self, attr, w)
+
+            # Reclaim widget if its saved coordinates are on a disconnected monitor
+            QTimer.singleShot(
+                0,
+                lambda widget=w: self._ensure_widget_on_screen(widget) if widget in self._widgets else None,
+            )
+
+        self._sync_hub_buttons()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -7386,11 +9242,17 @@ def main() -> None:
     Launcher._sync_server = _sync_srv
 
     launcher = Launcher(data)
+    app.aboutToQuit.connect(launcher.cleanup_on_quit)
     if sync_bridge:
         sync_bridge.sync_completed.connect(launcher._on_sync_completed)
         sync_bridge.file_received.connect(launcher._on_file_received)
-        
-    FloatingWidget.show_hub = lambda: (launcher.show(), launcher.raise_(), launcher.activateWindow())
+
+    if hasattr(app, "screenRemoved"):
+        app.screenRemoved.connect(launcher._on_screens_changed)
+    if hasattr(app, "primaryScreenChanged"):
+        app.primaryScreenChanged.connect(launcher._on_screens_changed)
+
+    FloatingWidget.show_hub = launcher.show_and_focus
     launcher.show()
     launcher.raise_()
     launcher.activateWindow()

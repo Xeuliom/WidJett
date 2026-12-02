@@ -34,9 +34,11 @@ from PyQt5.QtWidgets import (
     QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QLineEdit, QTextEdit, QScrollArea, QFrame, QSizePolicy,
     QGridLayout, QDialog, QApplication, QToolButton, QSpacerItem,
-    QListWidget, QListWidgetItem, QCalendarWidget
+    QListWidget, QListWidgetItem
 )
 import time
+
+from widgets.common import DATA_LOCK, atomic_write_json, load_json_safe, pick_date_dialog
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  Persistence helpers
@@ -54,15 +56,8 @@ NOTES_FILE = _get_notes_file()
 
 
 def _load_notes() -> list:
-    if NOTES_FILE.exists():
-        try:
-            with open(NOTES_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return data
-        except Exception:
-            pass
-    return []
+    data = load_json_safe(NOTES_FILE, default=[])
+    return data if isinstance(data, list) else []
 
 
 def _save_notes_sync(notes: list) -> list:
@@ -72,27 +67,27 @@ def _save_notes_sync(notes: list) -> list:
     so they are never accidentally resurrected or overwritten.
     """
     try:
-        disk_notes = _load_notes()
-        disk_map = {n["id"]: n for n in disk_notes if n.get("id")}
-        
-        for n in notes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            if nid in disk_map:
-                existing = disk_map[nid]
-                # SmartNotes only manages non-task-group notes.
-                # If disk entry is a task group, preserve its disk state (deleted, title, color, etc.)
-                if existing.get("is_task_group", False):
+        with DATA_LOCK:
+            disk_notes = _load_notes()
+            disk_map = {n["id"]: n for n in disk_notes if n.get("id")}
+
+            for n in notes:
+                nid = n.get("id")
+                if not nid:
                     continue
-                disk_map[nid] = n
-            else:
-                disk_map[nid] = n
-                
-        merged = list(disk_map.values())
-        with open(NOTES_FILE, "w", encoding="utf-8") as f:
-            json.dump(merged, f, indent=2, ensure_ascii=False)
-        return merged
+                if nid in disk_map:
+                    existing = disk_map[nid]
+                    # SmartNotes only manages non-task-group notes.
+                    # If disk entry is a task group, preserve its disk state (deleted, title, color, etc.)
+                    if existing.get("is_task_group", False):
+                        continue
+                    disk_map[nid] = n
+                else:
+                    disk_map[nid] = n
+
+            merged = list(disk_map.values())
+            atomic_write_json(NOTES_FILE, merged, indent=2)
+            return merged
     except Exception as e:
         print(f"[SmartNotes] Save error: {e}")
         return notes
@@ -381,7 +376,7 @@ class NoteEditDialog(QDialog):
         close_btn.setObjectName("NoteCloseBtn")
         close_btn.setFixedSize(28, 28)
         close_btn.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; "
+            f"QPushButton {{ background: transparent; border: none; padding: 0px; "
             f"color: {_TEXT_DIM}; border-radius: 7px; font-size: 14px; font-weight: 900; }}\n"
             f"QPushButton:hover {{ background: {_BTN_DANGER}; color: white; }}"
         )
@@ -575,43 +570,12 @@ class NoteEditDialog(QDialog):
         self._pin_btn.setText("📌 Pinned" if checked else "📌 Pin")
 
     def _pick_date(self):
-        dlg = QDialog(self)
-        dlg.setWindowFlags(Qt.FramelessWindowHint | Qt.Popup)
-        dlg.setStyleSheet("""
-            QDialog { background-color: rgba(18,18,30,255); border: 1px solid rgba(255,255,255,30); border-radius: 8px; }
-            QCalendarWidget QWidget { alternate-background-color: rgba(255,255,255,5); background-color: rgba(18,18,30,255); }
-            QCalendarWidget QAbstractItemView:enabled { color: white; background-color: rgba(18,18,30,255); selection-background-color: #9d8df5; selection-color: white; }
-            QCalendarWidget QWidget#qt_calendar_navigationbar { background-color: rgba(30,28,52,255); }
-            QCalendarWidget QToolButton { color: white; background-color: transparent; }
-            QCalendarWidget QToolButton:hover { background-color: rgba(255,255,255,20); }
-            QCalendarWidget QMenu { background-color: #1e1c34; color: white; }
-            QCalendarWidget QSpinBox { background-color: transparent; color: white; selection-background-color: #9d8df5; }
-        """)
-        lay = QVBoxLayout(dlg)
-        
-        cal = QCalendarWidget()
-        lay.addWidget(cal)
-        
-        btn_row = QHBoxLayout()
-        clear_btn = QPushButton("Clear Date")
-        clear_btn.setStyleSheet("padding: 6px; border-radius: 4px; background: rgba(200,50,50,150); color: white;")
-        clear_btn.clicked.connect(lambda: dlg.done(2))
-        btn_row.addWidget(clear_btn)
-        
-        ok_btn = QPushButton("Set Date")
-        ok_btn.setStyleSheet(f"padding: 6px; border-radius: 4px; background: rgba(157,141,245,200); color: white;")
-        ok_btn.clicked.connect(dlg.accept)
-        btn_row.addWidget(ok_btn)
-        
-        lay.addLayout(btn_row)
-        
-        res = dlg.exec_()
-        if res == QDialog.Accepted:
-            date_str = cal.selectedDate().toString("yyyy-MM-dd")
+        action, date_str = pick_date_dialog(self, self._note.get("due_date"))
+        if action == "set" and date_str:
             self._note["due_date"] = date_str
             self._date_btn.setText("🗓️  " + date_str)
             self._date_btn.setStyleSheet(self._date_btn_style(True))
-        elif res == 2:
+        elif action == "clear":
             self._note["due_date"] = None
             self._date_btn.setText("🗓️  Date")
             self._date_btn.setStyleSheet(self._date_btn_style(False))
@@ -971,6 +935,10 @@ class SmartNotesWidget(QWidget):
         self._notes = _load_notes()
         self._refresh_grid()
 
+    def open_note_by_id(self, note_id: str) -> None:
+        if note_id:
+            self._open_edit_dialog(note_id)
+
     # ── note CRUD ─────────────────────────────────────────────────────────────
 
     def _new_note(self):
@@ -1033,10 +1001,14 @@ class SmartNotesWidget(QWidget):
 
     def _do_save(self):
         """Called by the QTimer on the main thread; delegates I/O to a worker."""
-        snapshot = list(self._notes)   # cheap copy of list refs
+        snapshot = [dict(n) for n in self._notes]
+
+        def _bg_save():
+            with self._save_lock:
+                _save_notes_sync(snapshot)
+
         threading.Thread(
-            target=_save_notes_sync,
-            args=(snapshot,),
+            target=_bg_save,
             daemon=True,
         ).start()
         self._show_save_flash()

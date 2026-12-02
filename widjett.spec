@@ -20,9 +20,13 @@ hidden = [
     'requests.exceptions', 'requests.models', 'requests.sessions',
     'certifi', 'urllib3', 'charset_normalizer', 'idna',
     # stdlib modules used by new widgets
-    'calendar', 'json', 'uuid',
+    'calendar', 'json', 'uuid', 'pkgutil', 'wave', 'shutil', 'tempfile', 'ctypes',
+    # WidJett widget submodules
+    'widgets', 'widgets.common', 'widgets.audio', 'widgets.smartnotes', 'widgets.sysmonitor',
     # QR code pairing support
     'qrcode', 'PIL', 'PIL.ImageQt',
+    # LAN Sync Server and file share
+    'sync_server', 'http', 'http.server', 'mimetypes',
 ]
 
 a = Analysis(
@@ -31,6 +35,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ('alarm.wav', '.'),
+        ('takbir.wav', '.'),
         ('logo.png',  '.'),
         ('version.json', '.'),
         ('widgets',   'widgets'),

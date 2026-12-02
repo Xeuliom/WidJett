@@ -2,11 +2,13 @@ package com.widjett.app.data
 
 import android.content.Context
 import androidx.work.*
+import com.widjett.app.widget.WidgetUpdater
 import java.util.concurrent.TimeUnit
 
 /**
- * WorkManager job that runs every 15 minutes on Wi-Fi.
- * Does a bidirectional sync: pull from desktop then push local changes.
+ * WorkManager job that runs every 15 minutes (or on-demand after widget edits).
+ * Performs bidirectional sync: push local changes then pull desktop updates,
+ * with automatic LAN re-discovery if the desktop's IP changed.
  */
 class SyncWorker(
     appContext: Context,
@@ -14,19 +16,32 @@ class SyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val db     = WidJettApp.database
-        val repo   = SyncRepository(applicationContext, db)
-        val config = repo.loadConfig()
+        val db   = WidJettApp.getDatabase(applicationContext)
+        val repo = SyncRepository(applicationContext, db)
+        var config = repo.loadConfig()
 
-        if (!config.isConfigured) return Result.success()
+        if (!config.isConfigured) {
+            WidgetUpdater.refreshAll(applicationContext)
+            return Result.success()
+        }
 
-        // 1. Push local → desktop
-        val pushResult = repo.pushToDesktop(config)
-        // 2. Pull desktop → local
+        // 1. Push local -> desktop (re-discover desktop if IP changed)
+        var pushResult = repo.pushToDesktop(config)
+        if (pushResult is SyncResult.Error && config.token.isNotBlank()) {
+            val discovered = repo.autoDiscover(config)
+            if (discovered != null) {
+                config = discovered
+                pushResult = repo.pushToDesktop(config)
+            }
+        }
+
+        // 2. Pull desktop -> local
         val pullResult = repo.pullFromDesktop(config)
 
+        // Always refresh home screen widgets after sync attempt
+        WidgetUpdater.refreshAll(applicationContext)
+
         return if (pullResult is SyncResult.Error && pushResult is SyncResult.Error) {
-            // Both failed — retry later
             Result.retry()
         } else {
             Result.success()
@@ -35,6 +50,7 @@ class SyncWorker(
 
     companion object {
         private const val WORK_NAME = "widjett_periodic_sync"
+        private const val ONCE_WORK_NAME = "widjett_immediate_sync"
 
         fun schedule(context: Context) {
             val constraints = Constraints.Builder()
@@ -53,7 +69,7 @@ class SyncWorker(
             )
         }
 
-        /** One-shot immediate sync — called when user taps "Sync Now" */
+        /** One-shot immediate sync — called from Sync widget or after quick widget edits */
         fun runOnce(context: Context) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -63,7 +79,11 @@ class SyncWorker(
                 .setConstraints(constraints)
                 .build()
 
-            WorkManager.getInstance(context).enqueue(request)
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                ONCE_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                request
+            )
         }
     }
 }

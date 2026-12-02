@@ -1,3 +1,18 @@
 <resources>
     <string name="app_name">WidJett</string>
+
+    <string name="widget_todo_label">To-Do List</string>
+    <string name="widget_todo_desc">View, check off, and add to-dos right from your home screen</string>
+
+    <string name="widget_notes_label">Quick Notes</string>
+    <string name="widget_notes_desc">Read, edit, and type notes directly from your home screen</string>
+
+    <string name="widget_agenda_label">Daily Agenda</string>
+    <string name="widget_agenda_desc">Today\'s date, calendar events, pending tasks, and next alarm</string>
+
+    <string name="widget_prayer_label">Prayer Times</string>
+    <string name="widget_prayer_desc">Next prayer time, Hijri date, and quick refresh</string>
+
+    <string name="widget_sync_label">Sync &amp; Quick Actions</string>
+    <string name="widget_sync_desc">Desktop sync status with instant Sync, + Note, and + To-Do buttons</string>
 </resources>

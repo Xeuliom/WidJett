@@ -114,9 +114,21 @@
             android:foregroundServiceType="mediaPlayback" />
 
 
+        <!-- Quick Desktop Overlay (Add To-Do / Type Note without entering full app) -->
+        <activity
+            android:name=".widget.QuickEntryActivity"
+            android:exported="false"
+            android:theme="@style/Theme.WidJett.Overlay"
+            android:windowSoftInputMode="stateVisible|adjustResize"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleTop" />
+
         <!-- Glance Widgets -->
         <receiver
             android:name=".widget.WidJettGlanceReceiver"
+            android:label="@string/widget_todo_label"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -128,7 +140,32 @@
         </receiver>
 
         <receiver
+            android:name=".widget.NotesGlanceReceiver"
+            android:label="@string/widget_notes_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/notes_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.AgendaGlanceReceiver"
+            android:label="@string/widget_agenda_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/agenda_widget_info" />
+        </receiver>
+
+        <receiver
             android:name=".widget.PrayerGlanceReceiver"
+            android:label="@string/widget_prayer_label"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -140,6 +177,7 @@
 
         <receiver
             android:name=".widget.SyncStatusGlanceReceiver"
+            android:label="@string/widget_sync_label"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
